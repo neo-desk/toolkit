@@ -45,36 +45,66 @@ pub struct File {
     problem: Option<String>,
     /// There was no file: it is given a line or two at the top when written.
     fresh: bool,
+    /// Settings laid over the file's own when they are read, by dotted
+    /// name: per-machine `[when.*]` blocks and rules that hold. Never
+    /// written.
+    over: serde_json::Map<String, serde_json::Value>,
 }
 
 impl File {
     /// Reads the file at `path`. One that is not there is empty.
     pub fn open(path: PathBuf) -> Self {
         match std::fs::read_to_string(&path) {
-            Ok(text) => Self { path, fresh: false, ..Self::parse(&text) },
-            Err(_) => Self { path, doc: DocumentMut::new(), problem: None, fresh: true },
+            Ok(text) => Self { path, fresh: false, over: Default::default(), ..Self::parse(&text) },
+            Err(_) => Self { path, doc: DocumentMut::new(), problem: None, fresh: true, over: Default::default() },
         }
     }
 
-    /// The settings of the whole desktop.
+    /// The settings of the whole desktop, with the `[when.*]` blocks in it
+    /// that hold on this machine laid over them.
     pub fn desktop() -> Self {
-        Self::open(desktop_path())
+        let shape = crate::control::Shape::read(&[desktop_path()], &crate::control::shape::Machine::this());
+        Self::open(desktop_path()).laid_over(shape.overrides)
     }
 
-    /// The settings of one app.
+    /// The settings of one app, with the `[when.*]` blocks that hold on this
+    /// machine, in its file or the desktop's, laid over them.
     pub fn app(app: &str) -> Self {
-        Self::open(app_path(app))
+        let shape = crate::control::Shape::load(app);
+        Self::open(app_path(app)).laid_over(shape.overrides)
+    }
+
+    /// The file at `path`, one of an app's, with the `[when.*]` blocks that
+    /// hold on this machine, in it or the desktop's file, laid over it.
+    pub fn open_here(path: PathBuf) -> Self {
+        let shape = crate::control::Shape::read(&[desktop_path(), path.clone()], &crate::control::shape::Machine::this());
+        Self::open(path).laid_over(shape.overrides)
+    }
+
+    /// The same file, read with `over` (settings by dotted name, as
+    /// [`Shape::over`](crate::control::Shape::over) gives them) laid over
+    /// its own. What is written is still the file's own.
+    pub fn laid_over(mut self, over: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.over = over;
+        self
+    }
+
+    fn laid(&self, at: &[&str]) -> Option<&serde_json::Value> {
+        if self.over.is_empty() {
+            return None;
+        }
+        self.over.get(&at.join("."))
     }
 
     /// A file's text, read. With a mistake in it, it is empty and says so.
     pub fn parse(text: &str) -> Self {
         match text.parse::<DocumentMut>() {
-            Ok(doc) => Self { path: PathBuf::new(), doc, problem: None, fresh: false },
+            Ok(doc) => Self { path: PathBuf::new(), doc, problem: None, fresh: false, over: Default::default() },
             Err(e) => {
                 // The first line of what the parser says is the place and the fault.
                 let said = e.to_string();
                 let line = said.lines().next().unwrap_or("it is not TOML").trim().trim_start_matches("TOML parse error ").to_owned();
-                Self { path: PathBuf::new(), doc: DocumentMut::new(), problem: Some(line), fresh: false }
+                Self { path: PathBuf::new(), doc: DocumentMut::new(), problem: Some(line), fresh: false, over: Default::default() }
             }
         }
     }
@@ -101,25 +131,37 @@ impl File {
 
     /// Whether there is anything at all there: a setting, or a table of them.
     pub fn has(&self, at: &[&str]) -> bool {
-        self.item(at).is_some()
+        self.laid(at).is_some() || self.item(at).is_some()
     }
 
     pub fn text(&self, at: &[&str]) -> Option<&str> {
+        if let Some(v) = self.laid(at) {
+            return v.as_str();
+        }
         self.item(at)?.as_str()
     }
 
     /// A number, written whole or with a point.
     pub fn number(&self, at: &[&str]) -> Option<f64> {
+        if let Some(v) = self.laid(at) {
+            return v.as_f64().filter(|n| n.is_finite());
+        }
         let item = self.item(at)?;
         item.as_float().or_else(|| item.as_integer().map(|n| n as f64)).filter(|n| n.is_finite())
     }
 
     pub fn flag(&self, at: &[&str]) -> Option<bool> {
+        if let Some(v) = self.laid(at) {
+            return v.as_bool();
+        }
         self.item(at)?.as_bool()
     }
 
     /// A list of strings. Anything in it that is not a string is left out.
     pub fn list(&self, at: &[&str]) -> Option<Vec<String>> {
+        if let Some(v) = self.laid(at) {
+            return Some(v.as_array()?.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+        }
         Some(self.item(at)?.as_array()?.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
     }
 
@@ -138,7 +180,7 @@ impl File {
             .map(|t| {
                 let mut doc = DocumentMut::new();
                 *doc.as_table_mut() = t.clone();
-                File { path: self.path.clone(), doc, problem: None, fresh: false }
+                File { path: self.path.clone(), doc, problem: None, fresh: false, over: Default::default() }
             })
             .collect()
     }

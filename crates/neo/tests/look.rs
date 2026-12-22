@@ -186,7 +186,10 @@ fn read_png(path: &Path) -> (u32, u32, Vec<u8>) {
 }
 
 /// Compares what `h` shows with the picture called `name`.
-fn check<A: App>(h: &mut Harness<A>, name: &str, size: Size) {
+fn check<A: App>(h: &mut Harness<A>, name: &str, size: Size)
+where
+    A::Message: Send,
+{
     let dir = golden_dir();
     let golden = dir.join(format!("{name}.png"));
     if std::env::var_os("NEO_BLESS").is_some() {

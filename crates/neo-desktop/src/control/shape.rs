@@ -125,6 +125,9 @@ pub struct Shape {
     /// Settings as they stand after `[when.*]` blocks: every setting a
     /// file has, by dotted name.
     pub settings: Map<String, Value>,
+    /// Only what the `[when.*]` blocks that hold set, by dotted name: what
+    /// is laid over the files' own settings on this machine.
+    pub overrides: Map<String, Value>,
     /// Mistakes found, each naming its file: what was wrong is left out,
     /// and the rest is read.
     pub problems: Vec<String>,
@@ -136,6 +139,8 @@ pub struct Shape {
 struct Layer {
     name: String,
     table: Table,
+    /// A `[when.*]` block that holds on this machine.
+    when: bool,
 }
 
 /// What a machine is, for `[when.os.*]` and `[when.host.*]`.
@@ -190,7 +195,7 @@ impl Shape {
                         for (k, v) in t.iter() {
                             table.insert(k, v.clone());
                         }
-                        overlays.push(Layer { name: format!("{} [when.{kind}.{which}]", layer.name), table });
+                        overlays.push(Layer { name: format!("{} [when.{kind}.{which}]", layer.name), table, when: true });
                     }
                 }
             }
@@ -228,6 +233,9 @@ impl Shape {
             } else if !SECTIONS.contains(&k) {
                 flatten(k, v, &mut settings);
             }
+        }
+        if layer.when {
+            self.overrides.extend(settings.clone());
         }
         self.settings.extend(settings);
 
@@ -308,6 +316,19 @@ impl Shape {
         ruled.or_else(|| self.settings.get(name).cloned())
     }
 
+    /// What is laid over the files' own settings, by dotted name: the
+    /// `[when.*]` blocks that hold here, then the rules that hold of what
+    /// is `known`, later ones winning.
+    pub fn over(&self, known: &Map<String, Value>) -> Map<String, Value> {
+        let mut over = self.overrides.clone();
+        for rule in self.rules.iter().filter(|r| holds(&r.when, known)) {
+            for (k, v) in &rule.set {
+                over.insert(k.clone(), v.clone());
+            }
+        }
+        over
+    }
+
     /// The hooks to run for an event.
     pub fn hooks_for<'a>(&'a self, event: &'a str, fields: &'a Map<String, Value>) -> impl Iterator<Item = &'a Invocation> + 'a {
         self.hooks.iter().filter(move |h| h.on == event && holds(&h.when, fields)).map(|h| &h.run)
@@ -351,7 +372,7 @@ fn read_file(path: &Path, depth: usize, layers: &mut Vec<Layer>, shape: &mut Sha
             }
         }
     }
-    layers.push(Layer { name, table: doc.as_table().clone() });
+    layers.push(Layer { name, table: doc.as_table().clone(), when: false });
 }
 
 fn expand_home(p: &str) -> String {

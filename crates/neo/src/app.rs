@@ -256,7 +256,36 @@ impl<A: App> armature::App for Themed<A> {
     }
 }
 
-/// Opens a window and runs `app` until it closes.
-pub fn run<A: App>(app: A) -> Result<(), armature::Error> {
-    armature::run(Themed(app))
+/// Opens a window and runs `app` until it closes, on the reactive runtime:
+/// its state is a fold of [`App::update`] over its messages (see
+/// [`armature::Elm`]).
+pub fn run<A: App>(app: A) -> Result<(), armature::Error>
+where
+    A::Message: Send,
+{
+    armature::run_reactive(armature::Elm(Themed(app)))
+}
+
+/// Opens a window and runs a reactive `app` until it closes. Give its
+/// outputs Neo's look with [`themed`].
+pub fn run_reactive<R: armature::Reactive>(app: R) -> Result<(), armature::Error> {
+    armature::run_reactive(app)
+}
+
+/// Gives a reactive app's outputs Neo's look, as [`Themed`] does an
+/// [`App`]'s: `theme` as the window's style, Neo's typefaces, and Neo's
+/// title bar and menus around the view.
+pub fn themed<M: Clone + 'static>(out: &mut armature::Outputs<M>, theme: &armature::frp::Behavior<Theme>) {
+    out.style = theme.map(|theme| Style::new(theme).content(theme.palette().text).text(theme.text(TextRole::Body).style()).window_radius(theme.window_radius()).backdrop_blur(theme.glass.enabled.then_some(theme.glass.blur)));
+    out.fonts = Box::new(neo_theme::fonts::bundled);
+    let (menus, app_menu) = (out.menus.clone(), out.app_menu.clone());
+    out.frame = Some(Box::new(move |view, chrome: Chrome| {
+        let menus = if chrome.menu_bar { armature::with_app_entries(menus.sample(), app_menu.sample()) } else { vec![] };
+        Element::new(Frame::new(view, chrome.title, chrome.title_bar, chrome.rounded, chrome.background).menus(menus))
+    }));
+}
+
+/// The desktop's light or dark preference, as Neo's themes take it.
+pub fn system_scheme(scheme: &armature::frp::Behavior<armature::Scheme>) -> armature::frp::Behavior<Scheme> {
+    scheme.map(self::scheme)
 }
