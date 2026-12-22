@@ -66,3 +66,14 @@ where
         &mut self.0
     }
 }
+
+/// A reactive app run headlessly, as in a window: through its
+/// [`Driver`], whose `handle()` is what the app handed back and whose
+/// `send` sends it a message.
+pub type ReactiveHarness<R> = armature::testing::Harness<Driver<R>>;
+
+/// Runs a reactive app headlessly on the GPU, with a window of `size`
+/// logical pixels.
+pub fn reactive<R: armature::Reactive>(app: R, size: Size) -> Result<ReactiveHarness<R>, String> {
+    armature::testing::Harness::new(Driver::new(app), size)
+}
