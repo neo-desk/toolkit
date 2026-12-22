@@ -57,7 +57,7 @@ mod anim {
     pub use armature::Anim;
 }
 
-pub use app::{run, run_reactive, themed, App, Themed};
+pub use app::{run, run_reactive, system_scheme, themed, App, Themed};
 /// Reactive apps: behaviors, events and the driver that runs them. See
 /// [`armature::Reactive`].
 pub use armature::{frp, Driver, Elm, Inputs, Outputs, Reactive};

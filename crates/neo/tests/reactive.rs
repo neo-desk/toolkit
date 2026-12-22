@@ -49,7 +49,7 @@ impl Reactive for Counter {
         let n = io.ui.fold(0, |n, m| step(*n, m));
         let mut out = Outputs::new(n.map(view));
         out.title = n.map(|n| format!("Counted {n}"));
-        neo::themed(&mut out, &io.scheme, |scheme| Theme { scheme, ..Theme::default() });
+        neo::themed(&mut out, &neo::system_scheme(&io.scheme).map(|scheme| Theme { scheme, ..Theme::default() }));
         (out, ())
     }
 }

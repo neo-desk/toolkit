@@ -28,6 +28,7 @@
 
 pub mod apollo;
 pub mod live;
+pub mod reactive;
 mod appearance;
 pub mod autostart;
 pub mod config;

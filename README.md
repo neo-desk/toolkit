@@ -151,7 +151,7 @@ impl Reactive for Counter {
                 .push(button("+").on_press(Msg::Inc))
                 .into()
         }));
-        neo::themed(&mut out, &io.scheme, |scheme| Theme { scheme, ..Theme::default() });
+        neo::themed(&mut out, &neo::system_scheme(&io.scheme).map(|scheme| Theme { scheme, ..Theme::default() }));
         (out, ())
     }
 }
