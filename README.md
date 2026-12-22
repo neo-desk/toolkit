@@ -99,7 +99,7 @@ keys."mod+alt+t" = "code.terminal.toggle"
 editor.fontSize = 13
 ```
 
-`neo.toml` is read first, then the app's own file, each after what it includes; the `[when.*]` blocks that hold are laid over the lot. A key bound twice does what the later file says, and every file's rules and hooks count. A key in a file comes before the app's own keys, but only for keys no part of the window has taken already, so the editor's and the terminal's own typing comes first. A mistake is named, with its file, and the rest is read. For now, rules and the settings in `[when.*]` blocks are worked out and answered by `neo get`, but the apps themselves don't take them up yet: each still reads its own settings as before.
+`neo.toml` is read first, then the app's own file, each after what it includes; the `[when.*]` blocks that hold are laid over the lot. A key bound twice does what the later file says, and every file's rules and hooks count. A key in a file comes before the app's own keys, but only for keys no part of the window has taken already, so the editor's and the terminal's own typing comes first. A mistake is named, with its file, and the rest is read. The `[when.*]` blocks that hold on a computer apply to every app there: the desktop's settings and each app's own are read with them laid over. Rules apply in apps that read their settings through `neo_desktop::live`, which keeps them as behaviors that follow what the app says is true now (the open file's path, the mode); each app takes this up as it moves to the reactive runtime. `neo get` answers with both.
 
 `neo` drives the apps that are running, from a terminal or a script (`cargo install --path crates/neo-cli`, or `cargo install --git https://github.com/neo-desk/toolkit neo-cli`, puts it on the path). Each app listens on a socket only its user can reach.
 
@@ -128,33 +128,38 @@ A program built with plain `cargo build` or `cargo run` is a build of one's own 
 
 ## Writing an app
 
-Neo uses the Elm architecture. State lives in your type, `update` applies messages, and `view` describes the interface.
+A Neo app is a functional reactive program, run by [Armature](https://github.com/mcdearman/armature)'s reactive runtime. It is built once from its inputs: what its widgets send is an event, and time, the light or dark scheme and the window's focus are behaviors, values over continuous time. It gives back its view and title as behaviors made from them. A view that depends on time, an animation say, is drawn every frame while it moves and not at all once it has settled.
 
 ```rust
 use neo::prelude::*;
-
-#[derive(Default)]
-struct Counter { n: i32 }
+use neo::{Inputs, Outputs, Reactive};
 
 #[derive(Clone)]
 enum Msg { Inc, Dec }
 
-impl App for Counter {
+struct Counter;
+
+impl Reactive for Counter {
     type Message = Msg;
-    fn update(&mut self, m: Msg) {
-        match m { Msg::Inc => self.n += 1, Msg::Dec => self.n -= 1 }
-    }
-    fn view(&self) -> Element<Msg> {
-        row().spacing(12.0)
-            .push(button("−").on_press(Msg::Dec))
-            .push(text(self.n.to_string()).role(TextRole::Heading))
-            .push(button("+").on_press(Msg::Inc))
-            .into()
+    type Handle = ();
+    fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, ()) {
+        let n = io.ui.fold(0, |n, m| match m { Msg::Inc => n + 1, Msg::Dec => n - 1 });
+        let mut out = Outputs::new(n.map(|n| {
+            row().spacing(12.0)
+                .push(button("−").on_press(Msg::Dec))
+                .push(text(n.to_string()).role(TextRole::Heading))
+                .push(button("+").on_press(Msg::Inc))
+                .into()
+        }));
+        neo::themed(&mut out, &io.scheme, |scheme| Theme { scheme, ..Theme::default() });
+        (out, ())
     }
 }
 
-fn main() -> Result<(), neo::Error> { neo::run(Counter::default()) }
+fn main() -> Result<(), neo::Error> { neo::run_reactive(Counter) }
 ```
+
+An app written in the Elm architecture, with its state in its own type, `update` applying messages and `view` describing the interface, implements `neo::App` and runs with `neo::run`. It runs on the same runtime: its state is a fold of `update` over its messages, and its view a behavior read from that state. The apps move from that to the form above one at a time.
 
 ## Crates
 

@@ -27,6 +27,7 @@
 //! ```
 
 pub mod apollo;
+pub mod live;
 mod appearance;
 pub mod autostart;
 pub mod config;

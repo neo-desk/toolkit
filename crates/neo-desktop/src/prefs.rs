@@ -88,7 +88,7 @@ impl AppPrefs {
 
     /// Reads the settings file. A missing or unreadable file gives the defaults.
     pub fn load(path: &Path) -> Self {
-        let mut file = File::open(path.to_owned());
+        let mut file = File::open_here(path.to_owned());
         // Kept in a `.conf` beside it before: brought over, the once.
         if !path.exists()
             && let Ok(old) = std::fs::read_to_string(path.with_extension("conf"))
