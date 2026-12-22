@@ -66,6 +66,54 @@ launcher = true
 
 Settings kept in the older `.conf` files, and NeoCode's `settings.json`, are brought over the first time they are read; the old files are left where they are.
 
+### Keys, rules, hooks and the `neo` command line
+
+Every app has commands, each named for what it does (`code.open`, `files.go`, `recorder.screenshot`, `shell.tiling.focus-next`), and says what happens in it as events (`code.saved`, `files.trashed`, `recorder.recording-saved`). Beside its settings, any of the files above can bind keys to commands, set settings while a condition holds, and run a command when an event happens:
+
+```toml
+include = ["~/dotfiles/neo/keys.toml"]   # read first; this file wins
+
+[vars]
+leader = "space"           # used as $leader; mod is Cmd on macOS and Ctrl elsewhere unless set here
+
+[keys]                     # keys to a command, or to a list of the command and its arguments
+"mod+shift+o" = ["code.open", "~/notes/today.md"]
+"mod+k" = "none"           # frees a key a file before bound
+
+[keys.normal]              # only in that mode, in an app with modes (NeoCode's Vim and Helix keys)
+"$leader g" = "code.git.refresh"
+
+[[rule]]                   # settings that hold while every condition does
+when = { path = "*.md" }
+set = { editor.wrap = true }
+
+[[hook]]                   # a command run when an event happens and its conditions hold
+on = "code.saved"
+when = { path = "*.rs" }
+run = "code.format"
+
+[when.os.windows]          # laid over everything else, on that system or that computer only
+keys."mod+alt+t" = "code.terminal.toggle"
+
+[when.host."chris-mac"]
+editor.fontSize = 13
+```
+
+`neo.toml` is read first, then the app's own file, each after what it includes; the `[when.*]` blocks that hold are laid over the lot. A key bound twice does what the later file says, and every file's rules and hooks count. A key in a file comes before the app's own keys, but only for keys no part of the window has taken already, so the editor's and the terminal's own typing comes first. A mistake is named, with its file, and the rest is read. For now, rules and the settings in `[when.*]` blocks are worked out and answered by `neo get`, but the apps themselves don't take them up yet: each still reads its own settings as before.
+
+`neo` drives the apps that are running, from a terminal or a script (`cargo install --path crates/neo-cli`, or `cargo install --git https://github.com/neo-desk/toolkit neo-cli`, puts it on the path). Each app listens on a socket only its user can reach.
+
+```sh
+neo run code.open src/main.rs 12     # run a command in the running app
+neo watch code saved                 # its events as they happen, a JSON object a line
+neo list commands code               # what an app offers (also events, keys, problems)
+neo list apps                        # the apps running now
+neo get code editor.wrap --path README.md   # a setting as it stands, after per-machine blocks and rules
+neo config check                     # read every settings file and say what is wrong in them
+```
+
+Scripts, which would call commands and wait for events in a language rather than a file, are to be written in Idyll; see `docs/design/plugins-and-config.md`.
+
 ## Updates
 
 Every app follows a channel of its own, stable to begin with. When it starts it looks at the newest release on that channel; if that is newer than itself, it fetches its own program, checks its SHA-256 against the manifest, and puts it in place of the installed one, which is what runs from the next time the app opens (Restart, in its settings, does that at once). NeoShell says so. While it runs it looks again every six hours, and a notification says when something new is out on its channel; that is installed the next time it starts. Changing to another channel takes whatever is newest there, the next time the app starts or from its settings. Each app's settings (⌘, or Ctrl+,) choose its channel, whether updates are installed on startup or only told of, and check or install now; Settings ▸ **Updates** chooses the channel of every app in one place. In `apps/<app>.toml`:
@@ -128,6 +176,7 @@ For a conversation: `transcript` shows what has been said (`Said`, by `Speaker::
 | `neo` | The Neo toolkit: themed controls (buttons, inputs, toggles, sliders, menus, the code editor), the Neo title bar, and the `App` trait the apps implement, built on `armature`. |
 | `neo-desktop` | What the apps share: the appearance file and live reload, file helpers (standard folders, sizes, dates, Trash, open with the default app) and common layout pieces such as the sidebar and settings rows. |
 | `neo-term` | A terminal to put in an app: a shell in a pty, its screen, and the widget that shows it. NeoTerm and NeoCode's Ctrl+Tab panel are both this. |
+| `neo-cli` | `neo`, the command line that runs commands in the apps that are running, watches their events and reads their settings. |
 | `neo-xtask` | The project tasks for a repository of Neo apps (installing, icons, packing releases), behind `cargo xtask`, which is a few lines naming the apps. |
 | `apps/*` | The desktop apps above, one binary each. |
 
