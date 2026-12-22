@@ -1,10 +1,13 @@
 //! # Neo
 //!
 //! A cross-platform GUI toolkit built for the Neo desktop. Interfaces are
-//! described with the Elm architecture: an [`App`] owns its state, turns
-//! messages into state changes in `update`, and describes the interface in
-//! `view`. Neo keeps widget state such as hover, focus and animation between
-//! rebuilds.
+//! functional reactive programs: a [`Reactive`] app is built once from its
+//! inputs, events and behaviors over continuous time, and gives back its
+//! view as a behavior; [`themed`] gives it Neo's look. An [`App`] in the Elm
+//! architecture, which owns its state, turns messages into state changes in
+//! `update` and describes the interface in `view`, runs on the same runtime
+//! through [`Elm`]. Neo keeps widget state such as hover, focus and
+//! animation between rebuilds.
 //!
 //! Every widget paints through the [`Theme`], so the same code renders in
 //! light or dark, with any accent, and with translucent **glass** windows.
@@ -54,7 +57,10 @@ mod anim {
     pub use armature::Anim;
 }
 
-pub use app::{run, App, Themed};
+pub use app::{run, run_reactive, themed, App, Themed};
+/// Reactive apps: behaviors, events and the driver that runs them. See
+/// [`armature::Reactive`].
+pub use armature::{frp, Driver, Elm, Inputs, Outputs, Reactive};
 pub use cx::{FocusRing, ThemeCx};
 
 pub use armature::{Align, Anim, Cx, CursorIcon, Decorations, DrawCx, Element, Error, EventCx, Length, Limits, Padding, Proxy, ResizeEdge, Subscription, Ui, Widget, WidgetId, WindowGeometry, WindowRequest, WindowSettings, WindowState};
