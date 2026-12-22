@@ -277,6 +277,16 @@ impl<M: Clone + Send + 'static> Control<M> {
         &self.shape.problems
     }
 
+    /// Hands every event the app says happened to `send`, as `neo watch`
+    /// is given them: one JSON object a line. Once started.
+    pub fn watch(&self, send: std::sync::mpsc::Sender<String>) {
+        if let Some(shared) = &self.shared
+            && let Ok(mut watchers) = shared.watchers.lock()
+        {
+            watchers.push(Watcher { wants: vec![], send });
+        }
+    }
+
     /// Why the last command a key or a hook ran could not be, once.
     pub fn take_failure(&self) -> Option<String> {
         self.failed.borrow_mut().take()
