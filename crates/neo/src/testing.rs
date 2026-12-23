@@ -34,6 +34,12 @@ where
         &mut self.0.app_mut().app_mut().0
     }
 
+    /// Hands the app a message, as a widget would: for a test that drives
+    /// the app from outside its interface.
+    pub fn send(&mut self, message: A::Message) {
+        self.0.send(armature::Signal::Ui(message));
+    }
+
     /// The theme the app chose for the current system scheme.
     pub fn theme(&self) -> Theme {
         self.0.style().get::<Theme>().copied().unwrap_or_default()
