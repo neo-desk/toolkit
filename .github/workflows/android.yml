@@ -1,7 +1,8 @@
 name: Android
 
-# Neo built for an Android phone, and its widget gallery tried on an emulator:
-# started, tapped, put away and brought back, with a picture of the screen after each.
+# Neo built for an Android phone, and its widget gallery packaged for one. It is not
+# tried on an emulator here: a private repository's runners have two cores, and the
+# emulator does not finish starting on them (Armature's public workflow tries its own app).
 on:
   push:
     branches: [main, claude/keen-dijkstra-7rxqc3]
@@ -43,25 +44,3 @@ jobs:
         name: neo-gallery-apk
         path: packages/neo-gallery.apk
         if-no-files-found: error
-    - name: Let the emulator use the processor directly
-      run: |
-        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-        sudo udevadm control --reload-rules
-        sudo udevadm trigger --name-match=kvm
-    - name: Try it on an emulator
-      timeout-minutes: 15
-      continue-on-error: true
-      uses: reactivecircus/android-emulator-runner@v2
-      with:
-        api-level: 34
-        arch: x86_64
-        target: google_apis
-        emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-        disable-animations: true
-        script: sh android/try-on-emulator.sh packages/neo-gallery-emulator.apk dev.neo.gallery
-    - uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: tried-on-an-emulator
-        path: tried/
-        if-no-files-found: warn
