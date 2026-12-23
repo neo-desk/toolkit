@@ -12,13 +12,13 @@ use neo::testing::Harness;
 use neo::Size;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SchemePref {
+pub(crate) enum SchemePref {
     Auto,
     Light,
     Dark,
 }
 
-struct Gallery {
+pub(crate) struct Gallery {
     // Appearance
     scheme: SchemePref,
     accent: Accent,
@@ -88,7 +88,7 @@ impl Default for Gallery {
 }
 
 #[derive(Clone, Debug)]
-enum Msg {
+pub(crate) enum Msg {
     Scheme(SchemePref),
     Accent(Accent),
     Radius(f32),
@@ -509,6 +509,7 @@ impl Calc {
     }
 }
 
+#[allow(dead_code)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {

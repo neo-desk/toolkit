@@ -61,6 +61,11 @@ pub use app::{run, run_reactive, system_scheme, themed, App, Themed};
 /// Reactive apps: behaviors, events and the driver that runs them. See
 /// [`armature::Reactive`].
 pub use armature::{frp, Driver, Elm, Inputs, Outputs, Reactive};
+#[cfg(target_os = "android")]
+pub use app::{run_in, run_reactive_in};
+/// The activity an Android app is started in: see [`run_in`].
+#[cfg(target_os = "android")]
+pub use armature::AndroidApp;
 pub use cx::{FocusRing, ThemeCx};
 
 pub use armature::{Align, Anim, Cx, CursorIcon, Decorations, DrawCx, Element, Error, EventCx, Length, Limits, Padding, Proxy, ResizeEdge, Subscription, Ui, Widget, WidgetId, WindowGeometry, WindowRequest, WindowSettings, WindowState};
