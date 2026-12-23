@@ -159,6 +159,8 @@ impl Reactive for Counter {
 fn main() -> Result<(), neo::Error> { neo::run_reactive(Counter) }
 ```
 
+For a fuller walk through, with time, laps, a setting from the settings file and named commands, see [the stopwatch tour](docs/frp-tour.md) (`cargo run -p neo-desktop --example stopwatch`).
+
 An app written in the Elm architecture, with its state in its own type, `update` applying messages and `view` describing the interface, implements `neo::App` and runs with `neo::run`. It runs on the same runtime: its state is a fold of `update` over its messages, and its view a behavior read from that state. The apps move from that to the form above one at a time.
 
 ## Crates

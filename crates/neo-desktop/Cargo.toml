@@ -17,3 +17,8 @@ gethostname = "1"
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2"
+
+[[example]]
+name = "stopwatch"
+# Its tests run with the crate's: `cargo test -p neo-desktop --example stopwatch`.
+test = true
