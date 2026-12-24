@@ -136,7 +136,7 @@ impl Desktop {
         }
         // Looks for updates when the app starts, when its channel
         // changes, and now and then after.
-        update::tick(&AppPrefs::app_name(), self.prefs.channel, self.prefs.auto_update);
+        update::tick(&AppPrefs::app_name(), self.prefs.channel, self.prefs.auto_update, self.prefs.restart_after_update);
         let status = update::status();
         if status != self.update {
             self.update = status;

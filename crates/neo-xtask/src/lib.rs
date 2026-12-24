@@ -38,6 +38,7 @@ pub mod catalog;
 mod deps;
 mod icons;
 pub mod launcher;
+pub mod settings;
 pub mod uninstall;
 mod platform;
 mod release;
