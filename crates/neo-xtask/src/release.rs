@@ -8,14 +8,14 @@
 //! ```
 //!
 //! A release is published on GitHub (see `.github/workflows/release.yml`)
-//! with each app's program, gzipped, for each platform, and a
-//! `manifest.toml` that lists them with their SHA-256. `package` builds
-//! and packs this computer's programs, and writes what it packed to
+//! with each app's program, as a plain program file, for each platform,
+//! and a `manifest.toml` that lists them with their SHA-256. `package`
+//! builds this computer's programs, copies them out, and writes what it put
+//! there to
 //! `assets-<platform>.toml`; `manifest` puts those lists from every
 //! platform together under what the release is. The apps read the manifest
 //! to update themselves: see `neo_desktop::update`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -83,29 +83,28 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Packs this computer's builds of every app into `out`, one gzipped
-/// program each, and lists them in `assets-<platform>.toml`.
+/// Copies this computer's builds of every app into `out`, one program
+/// each, named for its platform (`neo-files-linux-x86_64`,
+/// `neo-files-windows-x86_64.exe`), and lists them in
+/// `assets-<platform>.toml`.
 pub fn package(out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let platform = update::platform();
     let mut list = String::new();
     for app in apps() {
         let program = std::fs::read(crate::built(app.bin)).map_err(|e| format!("{}: {e}", crate::built(app.bin).display()))?;
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        gz.write_all(&program).map_err(|e| e.to_string())?;
-        let packed = gz.finish().map_err(|e| e.to_string())?;
-        let file = format!("{}-{platform}.gz", app.bin);
-        std::fs::write(out.join(&file), &packed).map_err(|e| format!("{file}: {e}"))?;
+        let file = format!("{}-{platform}{}", app.bin, std::env::consts::EXE_SUFFIX);
+        std::fs::write(out.join(&file), &program).map_err(|e| format!("{file}: {e}"))?;
         list.push_str(&format!(
             "[[assets]]\napp = {}\nname = {}\nplatform = {}\nfile = {}\nsha256 = {}\nsize = {}\n\n",
             quote(app.bin),
             quote(app.name),
             quote(&platform),
             quote(&file),
-            quote(&sha256_hex(&packed)),
-            packed.len()
+            quote(&sha256_hex(&program)),
+            program.len()
         ));
-        println!("packed {file} ({:.1} MB)", packed.len() as f64 / 1e6);
+        println!("copied {file} ({:.1} MB)", program.len() as f64 / 1e6);
     }
     let listed = out.join(format!("assets-{platform}.toml"));
     std::fs::write(&listed, list).map_err(|e| format!("{}: {e}", listed.display()))?;

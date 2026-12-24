@@ -1,6 +1,6 @@
 # Releases of the toolkit: a tag `vX.Y.Z` for the workspace version, which
 # the apps can pin in place of a commit, and the `neo` command line program
-# for each platform under it, gzipped, with SHA256SUMS.
+# for each platform under it, as a plain program file, with SHA256SUMS.
 #
 # A new version in Cargo.toml on the default branch is released, with a tag
 # the workflow makes; so is a run by hand, or a tag pushed by hand. A
@@ -101,7 +101,7 @@ jobs:
           mkdir out
           exe=""
           if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
-          gzip -9 -c "target/release/neo$exe" > "out/neo-${{ matrix.platform }}$exe.gz"
+          cp "target/release/neo$exe" "out/neo-${{ matrix.platform }}$exe"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -130,7 +130,7 @@ jobs:
       - name: Release
         run: |
           cd release
-          sha256sum *.gz > SHA256SUMS
+          sha256sum neo-* > SHA256SUMS
           cd ..
           # Makes the tag at this commit unless it was pushed already.
           gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
