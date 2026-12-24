@@ -50,22 +50,28 @@ pub fn set_channel(listing: &Listing, channel: Channel) -> Result<(), String> {
     file.save().map_err(|e| format!("could not save {}'s settings: {e}", listing.app.name))
 }
 
-/// The newest release of the app on `channel`.
+/// The newest release of the app on `channel`. It may not have this
+/// computer's program yet: see [`built_here`].
 pub fn latest(listing: &Listing, channel: Channel) -> Result<Release, String> {
-    let release = update::latest_in(listing.repo, channel)?;
-    if release.asset(listing.app.bin, &update::platform()).is_none() {
-        return Err(format!("the {} release of {} has nothing for {}", channel.key(), listing.app.name, update::platform()));
-    }
-    Ok(release)
+    update::latest_in(listing.repo, channel)
 }
 
-/// Whether `release` is newer than what is installed, so that the app
-/// should be updated to it. An app whose build is not known is offered it.
-pub fn is_update(installed: &Installed, release: &Release, chosen: Channel) -> bool {
-    match &installed.record {
-        Some(r) => r.is_behind(release, chosen),
-        None => true,
-    }
+/// Whether `release` has the app's program for this computer. A release
+/// goes out with the programs that have been built, and the Mac one can
+/// follow later, when one of GitHub's Macs is free.
+pub fn built_here(listing: &Listing, release: &Release) -> bool {
+    release.asset(listing.app.bin, &update::platform()).is_some()
+}
+
+/// Whether `release` is newer than what is installed and has this
+/// computer's program, so that the app should be updated to it. An app
+/// whose build is not known is offered it.
+pub fn is_update(listing: &Listing, installed: &Installed, release: &Release, chosen: Channel) -> bool {
+    built_here(listing, release)
+        && match &installed.record {
+            Some(r) => r.is_behind(release, chosen),
+            None => true,
+        }
 }
 
 /// Installs `release` of the app: in place of the program that is here,
@@ -93,4 +99,35 @@ fn add_to_launcher(listing: &Listing, program: &std::path::Path) -> Result<(), S
     let _ = std::fs::remove_dir_all(&icons);
     crate::platform::refresh();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    use neo_desktop::update::Asset;
+
+    use crate::catalog;
+
+    fn release(version: &str, platforms: &[&str]) -> Release {
+        let assets = platforms
+            .iter()
+            .map(|p| Asset { app: "neo-files".into(), name: "Files".into(), platform: (*p).into(), file: format!("neo-files-{p}"), sha256: "00".into(), size: 1 })
+            .collect();
+        Release { channel: Channel::Stable, version: version.into(), commit: version.into(), date: "2026-12-24T03:17:00Z".into(), assets }
+    }
+
+    #[test]
+    fn a_release_not_built_for_this_computer_yet_is_no_update() {
+        let files = catalog::find("files").unwrap();
+        let old = release("0.1.0", &[&update::platform()]);
+        let installed = Installed { program: PathBuf::from("/bin/neo-files"), record: Some(Record::of_release(&old, Path::new("/bin/neo-files"))) };
+        let built = release("0.2.0", &[&update::platform()]);
+        let elsewhere = release("0.2.0", &["elsewhere"]);
+        assert!(built_here(files, &built) && is_update(files, &installed, &built, Channel::Stable));
+        assert!(!built_here(files, &elsewhere) && !is_update(files, &installed, &elsewhere, Channel::Stable));
+        let unknown = Installed { program: PathBuf::from("/bin/neo-files"), record: None };
+        assert!(is_update(files, &unknown, &built, Channel::Stable) && !is_update(files, &unknown, &elsewhere, Channel::Stable));
+    }
 }

@@ -662,7 +662,10 @@ impl Here {
             // Another window of this app, or an earlier run, put it in place.
             return Ok(Status::Installed(release));
         }
-        let asset = release.asset(app, &platform()).ok_or_else(|| format!("the {} release has no {app} for {}", channel.key(), platform()))?;
+        // A release goes out with the programs that have been built, and
+        // the Mac one can follow later (`.github/workflows/mac.yml`): until
+        // this computer's is there, the build here is the newest it can have.
+        let Some(asset) = release.asset(app, &platform()) else { return Ok(Status::UpToDate) };
         let name = asset.name.clone();
         if !install_it {
             if asked || self.note(app, "told").as_deref() != Some(release.commit.as_str()) {
@@ -915,6 +918,15 @@ sha256 = "00"
         // The build that is running is that release: up to date.
         let current = Here { build: build(Some(Channel::Nightly), "0.2.0", "abc", "2026-12-16T03:12:00Z"), ..here };
         assert_eq!(current.run("neo-demo", Channel::Nightly, true, true, false, &progress), Ok(Status::UpToDate));
+
+        // A newer release that has no program for this computer yet (its Mac
+        // build comes later) leaves the build here as it is, with no error.
+        let manifest = dir.join("releases/nightly/manifest.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, text.replace("commit = \"abc\"", "commit = \"def\"").replace(&format!("platform = \"{}\"", platform()), "platform = \"elsewhere\"")).unwrap();
+        assert_eq!(current.run("neo-demo", Channel::Nightly, true, true, false, &progress), Ok(Status::UpToDate));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        std::fs::write(&manifest, text).unwrap();
 
         // One that is not what the release lists is not put in place.
         let mut tampered = release.clone();

@@ -17,6 +17,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use neo_desktop::control::{Invocation, Shape, ipc};
+use neo_desktop::update;
 use neo_xtask::catalog::{self, Listing};
 use neo_xtask::launcher;
 use serde_json::{Value, json};
@@ -214,7 +215,8 @@ fn apps() -> Result<(), String> {
         };
         let newest = match (&latest, &here) {
             (Err(e), _) => format!("{} channel: {e}", channel.key()),
-            (Ok(r), Some(i)) if launcher::is_update(i, r, channel) => format!("update: {} ({})", r.label(), channel.key()),
+            (Ok(r), Some(i)) if launcher::is_update(l, i, r, channel) => format!("update: {} ({})", r.label(), channel.key()),
+            (Ok(r), _) if !launcher::built_here(l, r) => format!("{}: {}, not built for {} yet", channel.key(), r.label(), update::platform()),
             (Ok(r), Some(_)) => format!("up to date ({}: {})", channel.key(), r.label()),
             (Ok(r), None) => format!("{}: {}", channel.key(), r.label()),
         };
@@ -247,8 +249,14 @@ fn install(names: &[&str], fresh: bool) -> Result<(), String> {
                 continue;
             }
         };
+        if !launcher::built_here(l, &release) {
+            if !names.is_empty() {
+                println!("{} {} is not built for {} yet; the release gets it once it is", l.app.name, release.label(), update::platform());
+            }
+            continue;
+        }
         if let Some(i) = &here
-            && !launcher::is_update(i, &release, channel)
+            && !launcher::is_update(l, i, &release, channel)
         {
             if !names.is_empty() {
                 println!("{} is up to date: {}", l.app.name, release.label());
