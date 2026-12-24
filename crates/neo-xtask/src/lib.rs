@@ -74,6 +74,28 @@ pub fn apps() -> &'static [AppInfo] {
     project().apps
 }
 
+/// The version of the apps this repository releases, from its Cargo.toml:
+/// `[workspace.package]`, else `[package]`.
+pub fn version() -> String {
+    std::fs::read_to_string(root().join("Cargo.toml")).ok().and_then(|t| version_in(&t)).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+fn version_in(toml: &str) -> Option<String> {
+    let in_table = |name: &str| {
+        let mut inside = false;
+        toml.lines().find_map(|line| {
+            let line = line.trim();
+            if line.starts_with('[') {
+                inside = line == name;
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            (inside && key.trim() == "version").then(|| value.trim().trim_matches('"').to_owned()).filter(|v| !v.is_empty() && !v.starts_with('{'))
+        })
+    };
+    in_table("[workspace.package]").or_else(|| in_table("[package]"))
+}
+
 pub fn target_dir() -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"))
 }
@@ -104,6 +126,8 @@ fn build(stamp: Option<&release::Stamp>) -> Result<(), String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.arg("build").arg("--release").current_dir(root());
+    // Each app says its own version, not the toolkit's.
+    cmd.env("NEO_VERSION", version());
     for app in apps() {
         cmd.args(["-p", app.bin]);
     }
@@ -193,5 +217,18 @@ pub fn main(project: Project) -> ExitCode {
             eprintln!("xtask: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn version_in_reads_the_workspace_package_then_the_package() {
+        let ws = "[workspace]\nmembers = [\"xtask\"]\n\n[workspace.package]\nversion = \"0.1.4\"\nedition = \"2024\"\n";
+        assert_eq!(super::version_in(ws).as_deref(), Some("0.1.4"));
+        let one = "[package]\nname = \"x\"\nversion = \"2.0.1\"\n[dependencies]\nversion = \"9\"\n";
+        assert_eq!(super::version_in(one).as_deref(), Some("2.0.1"));
+        assert_eq!(super::version_in("[package]\nversion.workspace = true\n[workspace.package]\nversion = \"0.3.0\"\n").as_deref(), Some("0.3.0"));
+        assert_eq!(super::version_in("[dependencies]\nserde = \"1\"\n"), None);
     }
 }

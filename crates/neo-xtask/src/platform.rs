@@ -46,7 +46,7 @@ fn record(app: &AppInfo) {
         Some(release) => update::Record::of_release(release, &exe),
         None => {
             let stamp = crate::stamped();
-            update::Record { channel: stamp.map(|s| s.channel), version: env!("CARGO_PKG_VERSION").into(), commit: stamp.map(|s| s.commit.clone()).unwrap_or_default(), date: stamp.map_or_else(crate::release::now, |s| s.date.clone()), program: exe }
+            update::Record { channel: stamp.map(|s| s.channel), version: crate::version(), commit: stamp.map(|s| s.commit.clone()).unwrap_or_default(), date: stamp.map_or_else(crate::release::now, |s| s.date.clone()), program: exe }
         }
     };
     note.save(app.bin);
@@ -75,7 +75,7 @@ fn former_bundle(app: &AppInfo) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn info_plist(app: &AppInfo) -> String {
+fn info_plist(app: &AppInfo, version: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -101,7 +101,7 @@ fn info_plist(app: &AppInfo) -> String {
         name = app.name,
         bin = app.bin,
         id = app.id,
-        version = env!("CARGO_PKG_VERSION"),
+        version = version,
         usage = {
             let mut extra = String::new();
             if app.background {
@@ -130,7 +130,7 @@ pub fn program_path(app: &AppInfo) -> PathBuf {
 /// already there), its Info.plist and its icon from `icons`, laid out as
 /// `dist/icons` is, signed as one app and known to Launch Services.
 #[cfg(target_os = "macos")]
-pub fn place(app: &AppInfo, program: &Path, _entry: &str, icons: &Path) -> Result<(), String> {
+pub fn place(app: &AppInfo, program: &Path, _entry: &str, icons: &Path, version: &str) -> Result<(), String> {
     // Update in place, so Spotlight keeps the bundle it already indexed.
     let b = bundle(app);
     if let Some(old) = former_bundle(app) {
@@ -142,7 +142,7 @@ pub fn place(app: &AppInfo, program: &Path, _entry: &str, icons: &Path) -> Resul
     if program != exe {
         copy(program, &exe)?;
     }
-    std::fs::write(contents.join("Info.plist"), info_plist(app)).map_err(io("write Info.plist"))?;
+    std::fs::write(contents.join("Info.plist"), info_plist(app, version)).map_err(io("write Info.plist"))?;
     let resources = contents.join("Resources");
     std::fs::create_dir_all(&resources).map_err(io(resources.display()))?;
     let iconset = icons.join(format!("macos/{}.iconset", app.id));
@@ -169,7 +169,7 @@ pub fn refresh() {}
 #[cfg(target_os = "macos")]
 pub fn install() -> Result<(), String> {
     for app in apps() {
-        place(app, &built(app.bin), "", &icons_dir())?;
+        place(app, &built(app.bin), "", &icons_dir(), &crate::version())?;
         record(app);
         println!("installed {}", bundle(app).display());
     }
@@ -209,7 +209,7 @@ pub fn program_path(app: &AppInfo) -> PathBuf {
 /// already there), its menu entry, whose text is `entry`, and its icons
 /// from `icons`, laid out as `dist/icons` is.
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn place(app: &AppInfo, program: &Path, entry: &str, icons: &Path) -> Result<(), String> {
+pub fn place(app: &AppInfo, program: &Path, entry: &str, icons: &Path, _version: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let share = prefix().join("share");
     let exe = program_path(app);
@@ -243,7 +243,7 @@ pub fn install() -> Result<(), String> {
     for app in apps() {
         let entry = root().join("dist/applications").join(format!("{}.desktop", app.id));
         let entry = std::fs::read_to_string(&entry).map_err(io(entry.display()))?;
-        place(app, &built(app.bin), &entry, &icons_dir())?;
+        place(app, &built(app.bin), &entry, &icons_dir(), &crate::version())?;
         record(app);
         println!("installed {}", app.name);
     }
@@ -324,7 +324,7 @@ pub fn program_path(app: &AppInfo) -> PathBuf {
 /// already there), its icon from `icons`, laid out as `dist/icons` is,
 /// and its shortcut in the Start menu.
 #[cfg(windows)]
-pub fn place(app: &AppInfo, program: &Path, _entry: &str, icons: &Path) -> Result<(), String> {
+pub fn place(app: &AppInfo, program: &Path, _entry: &str, icons: &Path, _version: &str) -> Result<(), String> {
     let dir = install_dir();
     let menu = start_menu();
     std::fs::create_dir_all(&menu).map_err(io(menu.display()))?;
@@ -361,7 +361,7 @@ pub fn refresh() {}
 #[cfg(windows)]
 pub fn install() -> Result<(), String> {
     for app in apps() {
-        place(app, &built(app.bin), "", &icons_dir())?;
+        place(app, &built(app.bin), "", &icons_dir(), &crate::version())?;
         record(app);
         println!("installed {}", app.name);
     }

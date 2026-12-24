@@ -19,7 +19,8 @@
 //!
 //! A program that was not built for a channel (`cargo build` or `cargo
 //! run`) never updates itself: `cargo xtask install` and the release
-//! builds say which channel a build is for, through `NEO_CHANNEL`,
+//! builds say which channel a build is for, and which version of the app,
+//! through `NEO_CHANNEL`, `NEO_VERSION`,
 //! `NEO_COMMIT` and `NEO_BUILD_DATE` when it is compiled, and
 //! `NEO_REPOSITORY` names the GitHub repository it is released from. `NEO_UPDATES=off`
 //! in the environment turns updating off, and `NEO_UPDATE_URL` fetches
@@ -89,7 +90,9 @@ impl Build {
     pub fn current() -> Self {
         Self {
             channel: option_env!("NEO_CHANNEL").and_then(Channel::parse),
-            version: env!("CARGO_PKG_VERSION"),
+            // The app's own version, which `cargo xtask` stamps: this crate's
+            // is the toolkit's, which an app's release does not follow.
+            version: option_env!("NEO_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
             commit: option_env!("NEO_COMMIT").unwrap_or(""),
             date: option_env!("NEO_BUILD_DATE").unwrap_or(""),
         }
