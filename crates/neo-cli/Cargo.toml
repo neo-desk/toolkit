@@ -1,6 +1,6 @@
 [package]
 name = "neo-cli"
-description = "neo: run commands in, read settings of and watch the events of running Neo apps"
+description = "neo: run commands in, read settings of and watch the events of running Neo apps, and install and update them"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,4 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 neo-desktop.workspace = true
+neo-xtask.workspace = true
 serde_json = "1.0.151"

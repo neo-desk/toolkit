@@ -180,16 +180,20 @@ impl Release {
     /// on the same channel, a stable release has to be a later version and
     /// a nightly a later night.
     pub fn is_newer_than(&self, build: &Build, chosen: Channel) -> bool {
-        if self.channel != chosen || self.commit == build.commit {
+        self.newer(build.channel, build.version, build.commit, build.date, chosen)
+    }
+
+    fn newer(&self, channel: Option<Channel>, version: &str, commit: &str, date: &str, chosen: Channel) -> bool {
+        if self.channel != chosen || self.commit == commit {
             return false;
         }
-        if build.channel != Some(chosen) {
+        if channel != Some(chosen) {
             return true;
         }
         match chosen {
-            Channel::Stable => version_key(&self.version) > version_key(build.version),
+            Channel::Stable => version_key(&self.version) > version_key(version),
             // Written as RFC 3339 in UTC, the dates sort as text.
-            Channel::Nightly => self.date.as_str() > build.date,
+            Channel::Nightly => self.date.as_str() > date,
         }
     }
 }
@@ -205,13 +209,33 @@ pub fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Where a channel's releases are published, ending in `/`.
+/// The GitHub repository this program is released from: the one its build
+/// names, else the toolkit's.
+pub fn own_repository() -> &'static str {
+    option_env!("NEO_REPOSITORY").unwrap_or(env!("CARGO_PKG_REPOSITORY"))
+}
+
+/// Where a channel's releases of this app are published, ending in `/`.
 pub fn release_url(channel: Channel) -> String {
-    if let Some(base) = std::env::var("NEO_UPDATE_URL").ok().filter(|b| !b.is_empty()) {
-        return format!("{}/{}/", base.trim_end_matches('/'), channel.key());
+    release_url_in(own_repository(), channel)
+}
+
+/// Where a channel's releases from the repository at `repo` (such as
+/// `https://github.com/neo-desk/files`) are published, ending in `/`.
+///
+/// `NEO_UPDATE_URL` stands in for GitHub: `<url>/<channel>/`, or, where the
+/// URL has `{repo}` in it, that replaced by the repository's name, so that
+/// several apps' releases can be tried out side by side.
+pub fn release_url_in(repo: &str, channel: Channel) -> String {
+    url(std::env::var("NEO_UPDATE_URL").ok(), repo, channel)
+}
+
+fn url(stand_in: Option<String>, repo: &str, channel: Channel) -> String {
+    let repo = repo.trim_end_matches('/');
+    if let Some(base) = stand_in.filter(|b| !b.is_empty()) {
+        let name = repo.rsplit('/').next().unwrap_or(repo);
+        return format!("{}/{}/", base.replace("{repo}", name).trim_end_matches('/'), channel.key());
     }
-    // The app's own repository, which the build names; else Neo's.
-    let repo = option_env!("NEO_REPOSITORY").unwrap_or(env!("CARGO_PKG_REPOSITORY")).trim_end_matches('/');
     match channel {
         // The newest release that is not a pre-release: nightlies are.
         Channel::Stable => format!("{repo}/releases/latest/download/"),
@@ -241,14 +265,20 @@ fn state_dir() -> PathBuf {
     crate::config_dir().join("updates")
 }
 
-/// The newest release on `channel`.
+/// The newest release of this app on `channel`.
 pub fn latest(channel: Channel) -> Result<Release, String> {
+    latest_in(own_repository(), channel)
+}
+
+/// The newest release on `channel` from the repository at `repo`.
+pub fn latest_in(repo: &str, channel: Channel) -> Result<Release, String> {
     let to = std::env::temp_dir().join(format!("neo-{}-{}-{:?}.manifest.toml", channel.key(), std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
-    let fetched = fetch(&format!("{}manifest.toml", release_url(channel)), &to);
+    let fetched = fetch(&format!("{}manifest.toml", release_url_in(repo, channel)), &to);
     let text = std::fs::read_to_string(&to);
     let _ = std::fs::remove_file(&to);
     // GitHub says 404 until the channel has had a release.
-    fetched.map_err(|e| if e.contains(" 404") { format!("there is no {} release yet", channel.key()) } else { e })?;
+    // A folder that NEO_UPDATE_URL names, likewise, until it has one.
+    fetched.map_err(|e| if e.contains(" 404") || e.contains("(37)") { format!("there is no {} release yet", channel.key()) } else { e })?;
     let release = Release::parse(&text.map_err(|e| e.to_string())?)?;
     if release.channel != channel {
         return Err(format!("the {} channel's manifest is for {}", channel.key(), release.channel.key()));
@@ -266,14 +296,28 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// already running goes on running; the new one is run from the next
 /// time the app opens.
 pub fn install(release: &Release, app: &str, exe: &Path) -> Result<(), String> {
+    put(own_repository(), release, app, exe, &state_dir())
+}
+
+/// [`install`], for a release from the repository at `repo`: what the Neo
+/// Installer does for every app. What was put in place is noted, as
+/// [`Record`], for the Installer to read.
+pub fn install_from(repo: &str, release: &Release, app: &str, exe: &Path) -> Result<(), String> {
+    put(repo, release, app, exe, &state_dir())
+}
+
+/// Puts the program in place and notes it in `state`.
+fn put(repo: &str, release: &Release, app: &str, exe: &Path, state: &Path) -> Result<(), String> {
     let asset = release.asset(app, &platform()).ok_or_else(|| format!("this release has no {app} for {}", platform()))?;
     let dir = exe.parent().ok_or("the program is in no folder")?;
+    // An app installed for the first time has no folder yet.
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
     let name = exe.file_name().ok_or("the program has no name")?.to_string_lossy().into_owned();
     // Beside the program, so that it is moved into place, never half copied.
     let download = dir.join(format!(".{name}.download"));
     let fresh = dir.join(format!(".{name}.new"));
     let result = (|| {
-        fetch(&format!("{}{}", release_url(release.channel), asset.file), &download)?;
+        fetch(&format!("{}{}", release_url_in(repo, release.channel), asset.file), &download)?;
         let packed = std::fs::read(&download).map_err(|e| e.to_string())?;
         if asset.size != 0 && packed.len() as u64 != asset.size {
             return Err(format!("{} came to {} bytes, not the {} the release lists", asset.file, packed.len(), asset.size));
@@ -301,6 +345,7 @@ pub fn install(release: &Release, app: &str, exe: &Path) -> Result<(), String> {
         }
         std::fs::rename(&fresh, exe).map_err(|e| format!("could not put the new {app} in place: {e}"))?;
         resign(exe);
+        Record::of_release(release, exe).save_in(state, app);
         Ok(())
     })();
     let _ = std::fs::remove_file(&download);
@@ -321,6 +366,117 @@ fn resign(exe: &Path) {
     let Some(id) = plist.split("<key>CFBundleIdentifier</key>").nth(1).and_then(|s| s.split("<string>").nth(1)).and_then(|s| s.split("</string>").next()) else { return };
     let requirement = format!("=designated => identifier \"{id}\"");
     let _ = Command::new("codesign").args(["--force", "--deep", "--sign", "-", "--identifier", id, "-r", &requirement]).arg(bundle).output();
+}
+
+// ---------------------------------------------------------------------------
+// What is installed, for the Neo Installer
+
+/// A note of which build of an app is installed and where, kept in
+/// `updates/<app>.build` in Neo's settings folder. The app writes it when
+/// it starts (so a build of one's own, or one from `cargo xtask install`,
+/// is known too), and every install writes it, whoever does it: the app's
+/// own updater, the Neo Installer or `cargo xtask install --from`. The
+/// Installer reads it to show each app's version without running it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    /// The channel it was built for; None for a build of one's own.
+    pub channel: Option<Channel>,
+    pub version: String,
+    pub commit: String,
+    pub date: String,
+    /// Where its program is.
+    pub program: PathBuf,
+}
+
+impl Record {
+    /// The build that is running now, at `program`.
+    pub fn of_build(build: &Build, program: &Path) -> Self {
+        Self { channel: build.channel, version: build.version.into(), commit: build.commit.into(), date: build.date.into(), program: program.to_owned() }
+    }
+
+    /// A release's build of an app, put in place at `program`.
+    pub fn of_release(release: &Release, program: &Path) -> Self {
+        Self { channel: Some(release.channel), version: release.version.clone(), commit: release.commit.clone(), date: release.date.clone(), program: program.to_owned() }
+    }
+
+    /// Said for the user, as [`Build::label`]: `0.2.0`, `nightly of
+    /// 2026-12-16 (1a2b3c4)`, or `0.2.0, built here` for one's own.
+    pub fn label(&self) -> String {
+        match self.channel {
+            None => format!("{}, built here", self.version),
+            channel => label(channel, &self.version, &self.commit, &self.date),
+        }
+    }
+
+    /// Whether `release` is what the user, following `chosen`, should have
+    /// in place of this, as [`Release::is_newer_than`] says for a running app.
+    /// A build of one's own is never replaced unasked: it reads as newer.
+    pub fn is_behind(&self, release: &Release, chosen: Channel) -> bool {
+        self.channel.is_some() && release.newer(self.channel, &self.version, &self.commit, &self.date, chosen)
+    }
+
+    pub fn encode(&self) -> String {
+        let mut file = File::parse("");
+        file.set(&["channel"], self.channel.map_or("none", Channel::key));
+        file.set(&["version"], self.version.as_str());
+        file.set(&["commit"], self.commit.as_str());
+        file.set(&["date"], self.date.as_str());
+        file.set(&["program"], self.program.to_string_lossy().as_ref());
+        file.encode()
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let file = File::parse(text);
+        let field = |key: &str| file.text(&[key]).map(str::to_owned);
+        Some(Self { channel: field("channel").and_then(|c| Channel::parse(&c)), version: field("version")?, commit: field("commit").unwrap_or_default(), date: field("date").unwrap_or_default(), program: PathBuf::from(field("program")?) })
+    }
+
+    /// The note for `app` (its program's name, `neo-files`), if there is one.
+    pub fn load(app: &str) -> Option<Self> {
+        Self::load_from(&state_dir(), app)
+    }
+
+    pub fn load_from(state: &Path, app: &str) -> Option<Self> {
+        Self::parse(&std::fs::read_to_string(state.join(format!("{app}.build"))).ok()?)
+    }
+
+    pub fn save(&self, app: &str) {
+        self.save_in(&state_dir(), app);
+    }
+
+    pub fn save_in(&self, state: &Path, app: &str) {
+        let _ = std::fs::create_dir_all(state);
+        // Written beside and moved into place, so a reader never sees half.
+        let to = state.join(format!("{app}.build"));
+        let tmp = state.join(format!(".{app}.build.{}", std::process::id()));
+        if std::fs::write(&tmp, self.encode()).is_ok() && std::fs::rename(&tmp, &to).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Notes the build that is running, as [`Record`] says, once when the app
+/// starts. Not done for a program run from Cargo's build folder (`cargo
+/// run`, a test), which is not an installed app: Cargo marks that folder
+/// with a `CACHEDIR.TAG`.
+fn record_running(app: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| record_running_now(app));
+}
+
+fn record_running_now(app: &str) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.canonicalize().unwrap_or(exe);
+    if exe.ancestors().any(|d| d.join("CACHEDIR.TAG").is_file()) {
+        return;
+    }
+    let ours = Record::of_build(&Build::current(), &exe);
+    // An update put in place while this was running has already noted
+    // itself; this program is the old one only if it is not at that path.
+    if Record::load(app).is_some_and(|r| r == ours) {
+        return;
+    }
+    ours.save(app);
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +565,7 @@ pub fn status() -> Status {
 /// its channel changes, and every [`CHECK_EVERY`] after. Returns true if
 /// the status changed since the last call.
 pub fn tick(app: &str, channel: Channel, auto: bool) -> bool {
+    record_running(app);
     let mut u = updater();
     let before = u.status.clone();
     if off().is_some() {
@@ -506,7 +663,7 @@ impl Here {
         }
         let Some(_lock) = Lock::take(&self.state.join(format!("{app}.lock"))) else { return Ok(Status::Available(release)) };
         progress(Status::Installing(release.clone()));
-        install(&release, app, &self.exe)?;
+        put(own_repository(), &release, app, &self.exe, &self.state)?;
         self.set_note(app, "installed", &release.commit);
         tell(&format!("{name} was updated"), &format!("{} from the {} channel is installed, and is used from the next time {name} opens.", capitalised(&release.label()), channel.key()));
         Ok(Status::Installed(release))
@@ -521,6 +678,15 @@ impl Here {
         let _ = std::fs::create_dir_all(&self.state);
         let _ = std::fs::write(self.state.join(format!("{app}.{what}")), value);
     }
+}
+
+/// Notes that `commit` of `app` was put in place by someone other than the
+/// app (the Neo Installer), so that the app, when it next looks, says that
+/// it is installed and offers to restart rather than fetching it again.
+pub fn note_installed(app: &str, commit: &str) {
+    let state = state_dir();
+    let _ = std::fs::create_dir_all(&state);
+    let _ = std::fs::write(state.join(format!("{app}.installed")), commit);
 }
 
 fn tell(title: &str, body: &str) {
@@ -635,6 +801,37 @@ sha256 = "00"
     }
 
     #[test]
+    fn a_record_says_what_is_installed_and_whether_it_is_behind() {
+        let stable = |v: &str, c: &str| Release { channel: Channel::Stable, version: v.into(), commit: c.into(), date: "2026-12-20T03:00:00Z".into(), assets: vec![] };
+        let r = Record::of_release(&stable("0.2.0", "aaa"), Path::new("/x/neo-files"));
+        assert_eq!(Record::parse(&r.encode()), Some(r.clone()), "written and read back");
+        assert_eq!(r.label(), "0.2.0");
+        assert!(r.is_behind(&stable("0.2.1", "bbb"), Channel::Stable));
+        assert!(!r.is_behind(&stable("0.2.0", "aaa"), Channel::Stable));
+        let mut nightly = stable("0.3.0", "ccc");
+        nightly.channel = Channel::Nightly;
+        assert!(r.is_behind(&nightly, Channel::Nightly), "a stable build moves to nightly when that is chosen");
+        let own = Record { channel: None, ..r.clone() };
+        assert_eq!(own.label(), "0.2.0, built here");
+        assert!(!own.is_behind(&stable("9.0.0", "zzz"), Channel::Stable), "a build of one's own is never replaced unasked");
+        assert_eq!(Record::parse(&own.encode()).map(|o| o.channel), Some(None));
+        assert_eq!(Record::parse("version = \"1\""), None, "a note with no program says nothing");
+        let dir = std::env::temp_dir().join(format!("neo-record-{}", std::process::id()));
+        r.save_in(&dir, "neo-files");
+        assert_eq!(Record::load_from(&dir, "neo-files"), Some(r));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing left beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_repositories_can_stand_in_side_by_side() {
+        assert_eq!(url(None, "https://github.com/neo-desk/files/", Channel::Stable), "https://github.com/neo-desk/files/releases/latest/download/");
+        assert_eq!(url(None, "https://github.com/neo-desk/code", Channel::Nightly), "https://github.com/neo-desk/code/releases/download/nightly/");
+        assert_eq!(url(Some("file:///tmp/r/{repo}/".into()), "https://github.com/neo-desk/code", Channel::Nightly), "file:///tmp/r/code/nightly/");
+        assert_eq!(url(Some("file:///tmp/r".into()), "https://github.com/neo-desk/code", Channel::Stable), "file:///tmp/r/stable/", "one folder for every app, as before");
+    }
+
+    #[test]
     fn channels_are_written_and_read() {
         for c in Channel::ALL {
             assert_eq!(Channel::parse(c.key()), Some(c));
@@ -683,7 +880,7 @@ sha256 = "00"
         assert_eq!(here.note("neo-demo", "told").as_deref(), Some("abc"));
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         // On stable, there is nothing there: a channel with no release is a failure, said.
-        assert!(here.run("neo-demo", Channel::Stable, false, true, false, &progress).unwrap_err().contains("could not fetch"));
+        assert_eq!(here.run("neo-demo", Channel::Stable, false, true, false, &progress).unwrap_err(), "there is no stable release yet");
 
         // At startup it is installed, and noted, so another window does not do it again.
         assert_eq!(here.run("neo-demo", Channel::Nightly, true, true, false, &progress), Ok(Status::Installed(release.clone())));

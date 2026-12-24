@@ -34,8 +34,10 @@
 //!   Start menu's Neo folder.
 
 mod app_info;
+pub mod catalog;
 mod deps;
 mod icons;
+pub mod launcher;
 mod platform;
 mod release;
 
@@ -44,7 +46,7 @@ use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
 
 pub use app_info::AppInfo;
-use neo_desktop::update::Channel;
+use neo_desktop::update::{self, Channel};
 
 /// A repository of Neo apps.
 pub struct Project {
@@ -77,6 +79,19 @@ pub fn target_dir() -> PathBuf {
 
 /// Where the programs to install are, when not the ones built here.
 static PROGRAMS: OnceLock<PathBuf> = OnceLock::new();
+
+/// The release the programs to install were fetched from, if they were.
+static FETCHED: OnceLock<update::Release> = OnceLock::new();
+/// What the programs built here were stamped with, if anything.
+static STAMPED: OnceLock<release::Stamp> = OnceLock::new();
+
+fn installed_from() -> Option<&'static update::Release> {
+    FETCHED.get()
+}
+
+fn stamped() -> Option<&'static release::Stamp> {
+    STAMPED.get()
+}
 
 /// Path of a release binary, with `.exe` on Windows.
 pub fn built(bin: &str) -> PathBuf {
@@ -136,11 +151,19 @@ pub fn main(project: Project) -> ExitCode {
             let deps = if args.iter().any(|a| a == "--no-deps") { deps::ensure(false) } else { deps::ensure(true) };
             let programs = match channel_option(&args, "--from", None) {
                 // From a release: nothing is built here.
-                Ok(Some(channel)) => deps.and_then(|()| release::fetch(channel)).map(|dir| {
+                Ok(Some(channel)) => deps.and_then(|()| release::fetch(channel)).map(|(dir, from)| {
                     let _ = PROGRAMS.set(dir);
+                    let _ = FETCHED.set(from);
                 }),
                 Ok(None) if skip_build => deps,
-                Ok(None) => deps.and_then(|()| channel_option(&args, "--channel", Some(Channel::Stable))).and_then(|c| build(c.map(release::Stamp::new).as_ref())),
+                Ok(None) => deps.and_then(|()| channel_option(&args, "--channel", Some(Channel::Stable))).and_then(|c| {
+                    let stamp = c.map(release::Stamp::new);
+                    build(stamp.as_ref())?;
+                    if let Some(stamp) = stamp {
+                        let _ = STAMPED.set(stamp);
+                    }
+                    Ok(())
+                }),
                 Err(e) => Err(e),
             };
             programs.and_then(|()| platform::install())

@@ -1332,6 +1332,7 @@ name = "neo-cli"
 version = "0.1.0"
 dependencies = [
  "neo-desktop",
+ "neo-xtask",
  "serde_json",
 ]
 

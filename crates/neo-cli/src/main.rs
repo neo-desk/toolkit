@@ -7,6 +7,9 @@
 //!     neo list commands code             what an app offers, with help
 //!     neo list apps                      the apps running now
 //!     neo config check                   read every settings file, and say what is wrong
+//!     neo apps                           every Neo app, its version and whether there is an update
+//!     neo install files                  install an app from its releases, or update it
+//!     neo update                         update every app that has an update
 //!
 //! Each app listens on a socket of its own; see `neo_desktop::control::ipc`.
 
@@ -14,6 +17,8 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use neo_desktop::control::{Invocation, Shape, ipc};
+use neo_xtask::catalog::{self, Listing};
+use neo_xtask::launcher;
 use serde_json::{Value, json};
 
 const HELP: &str = "neo: drive the Neo apps that are running.
@@ -29,6 +34,10 @@ Usage:
   neo list apps                    The apps running now
   neo config check                 Read every settings file and say what is wrong in them
   neo config path                  Where the settings files are
+  neo apps                         Every Neo app: the version installed, and the newest on the
+                                   channel it follows
+  neo install APP...               Install APP from its releases, or update it if it is here
+  neo update [APP...]              Update APP, or every installed app that has an update
 
 APP is an app's short name: code, files, recorder, shell, settings… (neo-code works too).
 An argument that reads as JSON (12, true, [1,2]) is passed as that; anything else as text.";
@@ -50,6 +59,10 @@ fn main() -> ExitCode {
         }
         ["list", what @ ("commands" | "events" | "keys" | "problems"), app] => list(what, app),
         ["config", "check"] => check(),
+        ["apps"] => apps(),
+        ["install", names @ ..] if !names.is_empty() => install(names, true),
+        ["update"] => install(&[], false),
+        ["update", names @ ..] => install(names, false),
         ["config", "path"] => {
             println!("{}", neo_desktop::config_dir().display());
             Ok(())
@@ -168,6 +181,98 @@ fn check() -> Result<(), String> {
         problems.iter().for_each(|p| println!("{p}"));
         Err(format!("{} mistake{} in {read} files", problems.len(), if problems.len() == 1 { "" } else { "s" }))
     }
+}
+
+/// The Neo apps `names` name, or, with none, every one.
+fn listings(names: &[&str]) -> Result<Vec<&'static Listing>, String> {
+    if names.is_empty() {
+        return Ok(catalog::ALL.iter().collect());
+    }
+    names.iter().map(|n| catalog::find(n).ok_or_else(|| format!("there is no Neo app called {n}; `neo apps` lists them"))).collect()
+}
+
+fn apps() -> Result<(), String> {
+    // Every app's release is looked at at once: one at a time is slow.
+    let found: Vec<_> = std::thread::scope(|s| {
+        let looks: Vec<_> = catalog::ALL
+            .iter()
+            .map(|l| {
+                s.spawn(move || {
+                    let here = launcher::installed(l);
+                    let channel = launcher::channel(l, here.as_ref());
+                    (l, channel, launcher::latest(l, channel), here)
+                })
+            })
+            .collect();
+        looks.into_iter().map(|t| t.join().expect("a look at a release does not panic")).collect()
+    });
+    let width = catalog::ALL.iter().map(|l| l.app.name.len()).max().unwrap_or(0);
+    for (l, channel, latest, here) in found {
+        let installed = match &here {
+            None => "not installed".to_owned(),
+            Some(i) => i.record.as_ref().map_or_else(|| "installed, version not known".to_owned(), |r| r.label()),
+        };
+        let newest = match (&latest, &here) {
+            (Err(e), _) => format!("{} channel: {e}", channel.key()),
+            (Ok(r), Some(i)) if launcher::is_update(i, r, channel) => format!("update: {} ({})", r.label(), channel.key()),
+            (Ok(r), Some(_)) => format!("up to date ({}: {})", channel.key(), r.label()),
+            (Ok(r), None) => format!("{}: {}", channel.key(), r.label()),
+        };
+        println!("{:width$}  {installed:32}  {newest}", l.app.name);
+    }
+    Ok(())
+}
+
+/// Installs or updates the apps `names` names. With `fresh` an app that is
+/// not here is installed; without, only apps here are updated, and with no
+/// names every one of them that has an update.
+fn install(names: &[&str], fresh: bool) -> Result<(), String> {
+    let mut failed = 0;
+    let mut done = 0;
+    for l in listings(names)? {
+        let here = launcher::installed(l);
+        if here.is_none() && !fresh {
+            if !names.is_empty() {
+                eprintln!("{} is not installed: `neo install {}` installs it", l.app.name, l.short());
+                failed += 1;
+            }
+            continue;
+        }
+        let channel = launcher::channel(l, here.as_ref());
+        let release = match launcher::latest(l, channel) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{}: {e}", l.app.name);
+                failed += 1;
+                continue;
+            }
+        };
+        if let Some(i) = &here
+            && !launcher::is_update(i, &release, channel)
+        {
+            if !names.is_empty() {
+                println!("{} is up to date: {}", l.app.name, release.label());
+            }
+            continue;
+        }
+        match launcher::install(l, &release) {
+            Ok(r) => {
+                done += 1;
+                let verb = if here.is_some() { "updated" } else { "installed" };
+                println!("{verb} {} to {}", l.app.name, r.label());
+                // A copy that is running shows its own Restart button.
+                let _ = ipc::ask(l.short(), &json!({ "run": format!("{}.updates.check", l.short()), "args": [] }));
+            }
+            Err(e) => {
+                eprintln!("{}: {e}", l.app.name);
+                failed += 1;
+            }
+        }
+    }
+    if done == 0 && failed == 0 && names.is_empty() {
+        println!("Every installed app is up to date.");
+    }
+    if failed == 0 { Ok(()) } else { Err(format!("{failed} could not be done")) }
 }
 
 #[cfg(test)]
