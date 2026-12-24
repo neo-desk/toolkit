@@ -90,6 +90,38 @@ pub fn install(listing: &Listing, release: &Release) -> Result<Record, String> {
     Ok(Record::load(listing.app.bin).unwrap_or_else(|| Record::of_release(release, &program)))
 }
 
+/// Takes the app off this computer and puts `channel`'s release back, as
+/// if for the first time: every copy goes, from a release or built from
+/// source, under any of its names, and so do its settings and data when
+/// `with_data`. The release is fetched and checked before anything is
+/// removed, so a failed download leaves the app as it was.
+pub fn reinstall(listing: &Listing, with_data: bool) -> Result<Record, String> {
+    let here = installed(listing);
+    let channel = channel(listing, here.as_ref());
+    let release = latest(listing, channel)?;
+    if !built_here(listing, &release) {
+        return Err(format!("{} {} is not built for {} yet", listing.app.name, release.label(), update::platform()));
+    }
+    let program = program_path(&listing.app);
+    let staging = std::env::temp_dir().join(format!("neo-reinstall-{}-{}", listing.app.bin, std::process::id()));
+    let staged = staging.join(program.file_name().ok_or("the program has no name")?);
+    let result = (|| {
+        update::install_from(listing.repo, &release, listing.app.bin, &staged)?;
+        crate::uninstall::uninstall(listing, with_data)?;
+        add_to_launcher(listing, &staged)?;
+        let record = Record::of_release(&release, &program);
+        record.save(listing.app.bin);
+        update::note_installed(listing.app.bin, &release.commit);
+        // The channel is in the settings that went: kept, as it was chosen.
+        if with_data && channel != Channel::default() {
+            set_channel(listing, channel)?;
+        }
+        Ok(record)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
 /// Gives a newly installed app its place in the app launcher: its menu
 /// entry and icon on Linux, its bundle on macOS, its Start menu shortcut
 /// on Windows.
