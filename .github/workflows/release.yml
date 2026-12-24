@@ -1,0 +1,137 @@
+# Releases of the toolkit: a tag `vX.Y.Z` for the workspace version, which
+# the apps can pin in place of a commit, and the `neo` command line program
+# for each platform under it, gzipped, with SHA256SUMS.
+#
+# A new version in Cargo.toml on the default branch is released, with a tag
+# the workflow makes; so is a run by hand, or a tag pushed by hand. A
+# version that is already released is left alone.
+#
+# A pull request that touches how releases are made builds them, and
+# publishes nothing.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [main, claude/keen-dijkstra-7rxqc3]
+    paths: [Cargo.toml]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          publish=true
+          build=true
+          if [ "$EVENT" = pull_request ]; then
+            publish=false
+          elif [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match the workspace version $version."
+            exit 1
+          elif gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$version is already released."
+            publish=false
+            build=false
+          fi
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "$version, publish: $publish"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+          - platform: linux-aarch64
+            os: ubuntu-22.04-arm
+          - platform: macos-aarch64
+            os: macos-14
+          - platform: windows-x86_64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+
+      - name: Build and pack
+        shell: bash
+        run: |
+          cargo build --release -p neo-cli
+          mkdir out
+          exe=""
+          if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
+          gzip -9 -c "target/release/neo$exe" > "out/neo-${{ matrix.platform }}$exe.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neo-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: neo-*
+          merge-multiple: true
+
+      - name: Release
+        run: |
+          cd release
+          sha256sum *.gz > SHA256SUMS
+          cd ..
+          # Makes the tag at this commit unless it was pushed already.
+          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Neo toolkit $VERSION" --generate-notes
