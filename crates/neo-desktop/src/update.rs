@@ -657,8 +657,29 @@ fn run(app: &str, channel: Channel, install_it: bool, auto: bool, asked: bool) {
 
 /// The program to start again on, and what it was started with.
 fn restart_command() -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = placed(std::env::current_exe().ok()?);
     Some((exe.canonicalize().unwrap_or(exe), std::env::args_os().skip(1).collect()))
+}
+
+/// Where the program now in place is. Once the running program's file has
+/// been replaced, Linux names it with " (deleted)" on the end; the new
+/// program is at the name without it.
+fn placed(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => exe,
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn the_new_program_is_started_from_where_the_old_one_was() {
+        assert_eq!(placed(PathBuf::from("/home/a/.local/bin/neo-shell (deleted)")), PathBuf::from("/home/a/.local/bin/neo-shell"));
+        assert_eq!(placed(PathBuf::from("/home/a/.local/bin/neo-shell")), PathBuf::from("/home/a/.local/bin/neo-shell"));
+    }
 }
 
 /// Starts the app again on the program that is now in place: in place of
