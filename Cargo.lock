@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "neo"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "armature",
  "armature-render",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "neo-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "neo-desktop",
  "neo-xtask",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "flate2",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "neo-term"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "alacritty_terminal",
  "neo",
@@ -1360,14 +1360,14 @@ dependencies = [
 
 [[package]]
 name = "neo-theme"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "armature-render",
 ]
 
 [[package]]
 name = "neo-xtask"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "armature-render",
  "neo-desktop",
