@@ -10,6 +10,8 @@
 //!     neo apps                           every Neo app, its version and whether there is an update
 //!     neo install files                  install an app from its releases, or update it
 //!     neo update                         update every app that has an update
+//!     neo uninstall files --data         remove an app, with its settings and data
+//!     neo reinstall files                remove every copy of an app and install it again
 //!
 //! Each app listens on a socket of its own; see `neo_desktop::control::ipc`.
 
@@ -39,6 +41,10 @@ Usage:
                                    channel it follows
   neo install APP...               Install APP from its releases, or update it if it is here
   neo update [APP...]              Update APP, or every installed app that has an update
+  neo uninstall APP... [--data]    Remove every copy of APP, from a release or built from source;
+                                   with --data, its own settings and data too
+  neo reinstall APP... [--data]    Remove APP as uninstall does and install it again from its
+                                   channel's release
 
 APP is an app's short name: code, files, recorder, shell, settings… (neo-code works too).
 An argument that reads as JSON (12, true, [1,2]) is passed as that; anything else as text.";
@@ -64,6 +70,7 @@ fn main() -> ExitCode {
         ["install", names @ ..] if !names.is_empty() => install(names, true),
         ["update"] => install(&[], false),
         ["update", names @ ..] => install(names, false),
+        ["uninstall" | "reinstall", ..] => remove(&words),
         ["config", "path"] => {
             println!("{}", neo_desktop::config_dir().display());
             Ok(())
@@ -279,6 +286,39 @@ fn install(names: &[&str], fresh: bool) -> Result<(), String> {
     }
     if done == 0 && failed == 0 && names.is_empty() {
         println!("Every installed app is up to date.");
+    }
+    if failed == 0 { Ok(()) } else { Err(format!("{failed} could not be done")) }
+}
+
+/// `neo uninstall` and `neo reinstall`.
+fn remove(words: &[&str]) -> Result<(), String> {
+    let again = words[0] == "reinstall";
+    let with_data = words.contains(&"--data");
+    let names: Vec<&str> = words[1..].iter().copied().filter(|w| *w != "--data").collect();
+    if names.is_empty() {
+        return Err(format!("name the apps to {}: neo {} files", words[0], words[0]));
+    }
+    let at = neo_xtask::uninstall::Places::here();
+    let mut failed = 0;
+    for l in listings(&names)? {
+        let found = neo_xtask::uninstall::traces(l, &at);
+        let result = if again { launcher::reinstall(l, with_data).map(|r| format!("reinstalled {} {}", l.app.name, r.label())) } else { neo_xtask::uninstall::uninstall(l, with_data).map(|gone| if gone.is_empty() { format!("{} is not installed", l.app.name) } else { format!("removed {}", l.app.name) }) };
+        match result {
+            Ok(said) => {
+                for t in found.iter().filter(|t| with_data || t.kind == neo_xtask::uninstall::Kind::App) {
+                    println!("  removed {} ({})", t.shown(&at.home), t.what);
+                }
+                let kept: Vec<_> = found.iter().filter(|t| !with_data && t.kind == neo_xtask::uninstall::Kind::Data).collect();
+                if !kept.is_empty() {
+                    println!("  kept its settings and data: {} (--data removes them)", kept.iter().map(|t| t.shown(&at.home)).collect::<Vec<_>>().join(", "));
+                }
+                println!("{said}");
+            }
+            Err(e) => {
+                eprintln!("{}: {e}", l.app.name);
+                failed += 1;
+            }
+        }
     }
     if failed == 0 { Ok(()) } else { Err(format!("{failed} could not be done")) }
 }
