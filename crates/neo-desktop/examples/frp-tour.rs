@@ -108,6 +108,9 @@ impl Reactive for Tour {
         out.window = WindowSettings { size: Size::new(980.0, 640.0), min_size: Some(Size::new(760.0, 520.0)), app_id: Some("org.neo.FrpTour".into()), ..Default::default() };
         out.on_key = shared.on_key(|_| None);
         shared.dress(&mut out, &io, Msg::Desktop);
+        // The tour's own look: always dark, with a warm accent, whatever the
+        // desktop's scheme. Only this app; other Neo apps keep theirs.
+        neo::themed(&mut out, &shared.theme(&io).map(|t| Theme { scheme: Scheme::Dark, accent: Accent::Custom { light: Color::hex(0xB4532F), dark: Color::hex(0xD97757) }, ..t }));
         (out, Running { page, count, greeting, shared })
     }
 }
@@ -123,20 +126,49 @@ fn frames_per_second(io: &Inputs<Msg>) -> Behavior<u64> {
     ticks.fold((0u64, 0u64), |&(last, _), n| (n, n - last)).map(|(_, fps)| fps)
 }
 
+// The look: flat fills with no borders or shadows, and controls shaped as
+// rounded pills. These are plain colours on containers and buttons, local
+// to this example; the toolkit's own surfaces are left as they are.
+const SIDEBAR: u32 = 0x1F1E1D;
+const PANEL: u32 = 0x2A2927;
+const CHIP: u32 = 0x393835;
+const PILL: f32 = 999.0;
+
+/// A secondary action: a flat pill.
+fn pill(label: &str, msg: Msg) -> Element<Msg> {
+    container(button(label).kind(ButtonKind::Ghost).radius(PILL).padding([8.0, 16.0]).width(Length::Fill).on_press(msg))
+        .background(Background::Color(Color::hex(CHIP)))
+        .radius(PILL)
+        .width(Length::Fill)
+        .into()
+}
+
+/// The main action: a pill filled with the accent.
+fn primary(label: &str, msg: Msg) -> Element<Msg> {
+    button(label).kind(ButtonKind::Accent).radius(PILL).padding([8.0, 16.0]).width(Length::Fill).on_press(msg).into()
+}
+
+/// A flat, rounded panel a shade lighter than the window, which is the dark theme's own.
+fn panel(child: impl Into<Element<Msg>>) -> Container<Msg> {
+    container(child).background(Background::Color(Color::hex(PANEL))).radius(20.0)
+}
+
 /// The window: the pages down the side, the page, and the frame counter.
 fn frame(page: usize, content: Element<Msg>, fps: u64) -> Element<Msg> {
     let mut side = column().spacing(4.0).width(230.0).height(Length::Fill).padding(12.0);
     side = side.push(text("FRP in Neo").role(TextRole::Title)).push(Space::new(0.0, 8.0));
     for (i, name) in PAGES.iter().enumerate() {
-        let kind = if i == page { ButtonKind::Accent } else { ButtonKind::Ghost };
-        side = side.push(button(format!("{}. {name}", i + 1)).kind(kind).width(Length::Fill).align_x(Align::Start).on_press(Msg::Page(i)));
+        let item = button(format!("{}. {name}", i + 1)).kind(ButtonKind::Ghost).radius(PILL).padding([6.0, 14.0]).width(Length::Fill).align_x(Align::Start).on_press(Msg::Page(i));
+        // The page on screen is a filled pill; the others are bare text.
+        let fill = if i == page { Background::Color(Color::hex(CHIP)) } else { Background::None };
+        side = side.push(container(item).background(fill).radius(PILL).width(Length::Fill));
     }
     side = side.push(Space::fill_y()).push(text(format!("Frames drawn in the last second: {fps}")).role(TextRole::Caption).tone(Tone::Muted)).push(
         text(if fps > 10 { "Something on screen is moving, so every frame is drawn." } else { "Nothing is moving: a frame is drawn only when something changes." })
             .role(TextRole::Caption)
             .tone(Tone::Muted),
     );
-    row().width(Length::Fill).height(Length::Fill).push(container(side).surface(Surface::Card).height(Length::Fill)).push(content).into()
+    row().width(Length::Fill).height(Length::Fill).push(container(side).background(Background::Color(Color::hex(SIDEBAR))).height(Length::Fill)).push(content).into()
 }
 
 /// A page: its title and explanation on the left, the live piece on the right.
@@ -148,7 +180,7 @@ fn page(title: &str, words: &str, live: Element<Msg>) -> Element<Msg> {
         .width(Length::Fill)
         .height(Length::Fill)
         .push(scrollable(explain).width(Length::Portion(5)).height(Length::Fill))
-        .push(container(live).surface(Surface::Card).padding(18.0).width(Length::Portion(4)))
+        .push(panel(live).padding(20.0).width(Length::Portion(4)))
         .into()
 }
 
@@ -185,7 +217,7 @@ fn page_events(io: &Inputs<Msg>) -> Behavior<Element<Msg>> {
         log
     });
     log.map(|log| {
-        let buttons = ["Red", "Green", "Blue"].into_iter().fold(row().spacing(8.0).width(Length::Fill), |r, c| r.push(button(c).width(Length::Fill).on_press(Msg::Tap(c))));
+        let buttons = ["Red", "Green", "Blue"].into_iter().fold(row().spacing(8.0).width(Length::Fill), |r, c| r.push(pill(c, Msg::Tap(c))));
         let mut list = column().spacing(6.0).width(Length::Fill);
         if log.is_empty() {
             list = list.push(text("No occurrences yet.").tone(Tone::Muted));
@@ -228,12 +260,7 @@ fn page_fold(io: &Inputs<Msg>) -> (Behavior<i64>, Behavior<Element<Msg>>) {
     let squared = count.map(|n| n * n);
     let parity = count.map(|n| if n % 2 == 0 { "even" } else { "odd" });
     let view = count.zip(&squared, |n, s| (n, s)).zip(&parity, |(n, s), p| {
-        let buttons = row()
-            .spacing(8.0)
-            .width(Length::Fill)
-            .push(button("−").width(Length::Fill).on_press(Msg::Dec))
-            .push(button("Zero").width(Length::Fill).on_press(Msg::Zero))
-            .push(button("+").width(Length::Fill).on_press(Msg::Inc));
+        let buttons = row().spacing(8.0).width(Length::Fill).push(pill("−", Msg::Dec)).push(pill("Zero", Msg::Zero)).push(pill("+", Msg::Inc));
         let value =
             |name: &str, v: String| -> Element<Msg> { row().width(Length::Fill).push(text(name).mono().tone(Tone::Muted)).push(Space::fill_x()).push(text(v).mono().role(TextRole::Title)).into() };
         let live = column().spacing(14.0).width(Length::Fill).push(buttons).push(value("count", n.to_string())).push(value("squared", s.to_string())).push(value("parity", p.to_string()));
@@ -353,13 +380,7 @@ fn page_switch(io: &Inputs<Msg>) -> Behavior<Element<Msg>> {
             .width(Length::Fill)
             .push(text(format!("{e:.2} s")).mono().role(TextRole::Display).align(Align::Center).width(Length::Fill))
             .push(progress_bar(((e % 10.0) / 10.0) as f32).width(Length::Fill))
-            .push(
-                row()
-                    .spacing(8.0)
-                    .width(Length::Fill)
-                    .push(button("Reset").width(Length::Fill).on_press(Msg::Reset))
-                    .push(button(if running { "Stop" } else { "Start" }).kind(ButtonKind::Accent).width(Length::Fill).on_press(Msg::Toggle)),
-            )
+            .push(row().spacing(8.0).width(Length::Fill).push(pill("Reset", Msg::Reset)).push(primary(if running { "Stop" } else { "Start" }, Msg::Toggle)))
             .push(label(if running { "elapsed follows time.map(…)" } else { "elapsed is a constant" }));
         page("Switch", SWITCH, live.into())
     })
@@ -401,7 +422,7 @@ fn page_out(io: &Inputs<Msg>, shared: &Shared<Msg>) -> Behavior<Element<Msg>> {
         let live = column()
             .spacing(14.0)
             .width(Length::Fill)
-            .push(button("Ping").kind(ButtonKind::Accent).width(Length::Fill).on_press(Msg::Ping))
+            .push(primary("Ping", Msg::Ping))
             .push(row().width(Length::Fill).push(text("pings").mono().tone(Tone::Muted)).push(Space::fill_x()).push(text(n.to_string()).mono().role(TextRole::Title)))
             .push(label("Last said with tour.say"))
             .push(text(if s.is_empty() { "Nothing yet.".to_string() } else { s }).role(TextRole::Title));
@@ -464,7 +485,7 @@ fn page_settings(io: &Inputs<Msg>, shared: &Shared<Msg>, page_no: &Behavior<usiz
             .width(Length::Fill)
             .push(label("Your greeting"))
             .push(text_input("Type a greeting", d).on_input(Msg::Draft).on_submit(Msg::Save))
-            .push(button("Save to the settings file").kind(ButtonKind::Accent).width(Length::Fill).on_press(Msg::Save))
+            .push(primary("Save to the settings file", Msg::Save))
             .push(Space::new(0.0, 8.0))
             .push(label("greeting, as read back from the file"))
             .push(text(if g.is_empty() { "(not set)".to_string() } else { g }).role(TextRole::Heading))
