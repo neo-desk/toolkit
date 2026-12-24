@@ -1370,7 +1370,6 @@ name = "neo-xtask"
 version = "0.1.0"
 dependencies = [
  "armature-render",
- "flate2",
  "neo-desktop",
  "neo-theme",
  "sha2",

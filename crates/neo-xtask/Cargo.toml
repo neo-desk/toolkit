@@ -10,5 +10,4 @@ repository.workspace = true
 neo-theme.workspace = true
 neo-desktop.workspace = true
 armature-render.workspace = true
-flate2 = "1"
 sha2 = "0.10"

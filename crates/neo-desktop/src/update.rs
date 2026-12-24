@@ -121,7 +121,8 @@ pub struct Asset {
     pub name: String,
     /// `linux-x86_64`, `macos-aarch64`, `windows-x86_64`: see [`platform`].
     pub platform: String,
-    /// The file in the release: the program, gzipped.
+    /// The file in the release: the program itself. Releases before
+    /// 0.1.1 gzipped it, as `<file>.gz`, and those are still read.
     pub file: String,
     /// SHA-256 of that file, in hex.
     pub sha256: String,
@@ -306,6 +307,17 @@ pub fn install_from(repo: &str, release: &Release, app: &str, exe: &Path) -> Res
     put(repo, release, app, exe, &state_dir())
 }
 
+/// The program in a release's `file`: the file itself, or, for releases
+/// before 0.1.1, the file gunzipped.
+fn program_from(file: &str, packed: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !file.ends_with(".gz") {
+        return Ok(packed);
+    }
+    let mut program = Vec::new();
+    flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut program).map_err(|e| format!("{file} could not be unpacked: {e}"))?;
+    Ok(program)
+}
+
 /// Puts the program in place and notes it in `state`.
 fn put(repo: &str, release: &Release, app: &str, exe: &Path, state: &Path) -> Result<(), String> {
     let asset = release.asset(app, &platform()).ok_or_else(|| format!("this release has no {app} for {}", platform()))?;
@@ -325,8 +337,7 @@ fn put(repo: &str, release: &Release, app: &str, exe: &Path, state: &Path) -> Re
         if sha256_hex(&packed) != asset.sha256 {
             return Err(format!("{} is not what the release lists: its SHA-256 differs", asset.file));
         }
-        let mut program = Vec::new();
-        flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut program).map_err(|e| format!("{} could not be unpacked: {e}", asset.file))?;
+        let program = program_from(&asset.file, packed)?;
         std::fs::write(&fresh, &program).map_err(|e| format!("could not write {}: {e}", fresh.display()))?;
         #[cfg(unix)]
         {
@@ -824,6 +835,17 @@ sha256 = "00"
     }
 
     #[test]
+    fn a_release_carries_plain_programs_and_older_ones_gzipped_programs_still_install() {
+        let program = b"\x7fELF the program".to_vec();
+        assert_eq!(program_from("neo-files-linux-x86_64", program.clone()), Ok(program.clone()));
+        assert_eq!(program_from("neo-files-windows-x86_64.exe", program.clone()), Ok(program.clone()));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&program).unwrap();
+        assert_eq!(program_from("neo-files-linux-x86_64.gz", gz.finish().unwrap()), Ok(program.clone()));
+        assert!(program_from("neo-files-linux-x86_64.gz", program).is_err(), "a file that says it is gzipped and is not is refused");
+    }
+
+    #[test]
     fn several_repositories_can_stand_in_side_by_side() {
         assert_eq!(url(None, "https://github.com/neo-desk/files/", Channel::Stable), "https://github.com/neo-desk/files/releases/latest/download/");
         assert_eq!(url(None, "https://github.com/neo-desk/code", Channel::Nightly), "https://github.com/neo-desk/code/releases/download/nightly/");
@@ -845,10 +867,8 @@ sha256 = "00"
     fn publish(dir: &Path, commit: &str, date: &str, program: &[u8]) -> Release {
         let releases = dir.join("nightly");
         std::fs::create_dir_all(&releases).unwrap();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(program).unwrap();
-        let packed = gz.finish().unwrap();
-        let file = format!("neo-demo-{}.gz", platform());
+        let packed = program.to_vec();
+        let file = format!("neo-demo-{}{}", platform(), std::env::consts::EXE_SUFFIX);
         std::fs::write(releases.join(&file), &packed).unwrap();
         let manifest = format!(
             "channel = \"nightly\"\nversion = \"0.2.0\"\ncommit = \"{commit}\"\ndate = \"{date}\"\n\n[[assets]]\napp = \"neo-demo\"\nname = \"Demo\"\nplatform = \"{}\"\nfile = \"{file}\"\nsha256 = \"{}\"\nsize = {}\n",
