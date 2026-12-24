@@ -9,6 +9,14 @@ cargo test -p neo-desktop --example stopwatch
 
 Space starts and stops it, L keeps a lap, Escape resets it.
 
+For the same ideas one at a time, with each one live beside its explanation, run the interactive tour, which is itself a Neo app:
+
+```sh
+cargo run -p neo-desktop --example frp-tour
+```
+
+Its six pages cover events, state as a fold, behaviors that move with time, `switch`, events out and commands, and settings as behaviors. A counter at the bottom left shows how many frames were drawn in the last second, so you can watch drawing stop when nothing moves.
+
 ![The stopwatch, running, with three laps](frp-tour/stopwatch-dark.png)
 
 ## The idea in two types
