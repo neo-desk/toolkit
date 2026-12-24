@@ -147,17 +147,19 @@ pub fn manifest(dir: &Path, stamp: &Stamp) -> Result<(), String> {
 
 /// Fetches the newest release on `channel` into a folder of programs,
 /// ready to install from, and says where.
-pub fn fetch(channel: Channel) -> Result<PathBuf, String> {
-    let release = update::latest(channel)?;
+pub fn fetch(channel: Channel) -> Result<(PathBuf, update::Release), String> {
+    // This repository's releases, not the toolkit's.
+    let repo = crate::project().repository;
+    let release = update::latest_in(repo, channel)?;
     println!("fetching {} from the {} channel", release.label(), channel.key());
     let dir = crate::target_dir().join("neo-release").join(channel.key());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for app in apps() {
         let program = dir.join(format!("{}{}", app.bin, std::env::consts::EXE_SUFFIX));
-        update::install(&release, app.bin, &program)?;
+        update::install_from(repo, &release, app.bin, &program)?;
         println!("fetched {}", app.name);
     }
-    Ok(dir)
+    Ok((dir, release))
 }
 
 #[cfg(test)]

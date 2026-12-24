@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[cfg(target_os = "macos")]
+use neo_desktop::update;
+
 use crate::AppInfo;
 use crate::apps;
 use crate::{built, root};
@@ -34,6 +35,21 @@ fn icons_dir() -> PathBuf {
 #[cfg(unix)]
 fn try_run(program: &str, args: &[&str]) {
     let _ = Command::new(program).args(args).output();
+}
+
+/// Notes what was installed for `app`, for the Neo Installer (see
+/// `neo_desktop::update::Record`): the release it came from, or a build of
+/// this checkout, for the channel it was built for.
+fn record(app: &AppInfo) {
+    let exe = program_path(app);
+    let note = match crate::installed_from() {
+        Some(release) => update::Record::of_release(release, &exe),
+        None => {
+            let stamp = crate::stamped();
+            update::Record { channel: stamp.map(|s| s.channel), version: env!("CARGO_PKG_VERSION").into(), commit: stamp.map(|s| s.commit.clone()).unwrap_or_default(), date: stamp.map_or_else(crate::release::now, |s| s.date.clone()), program: exe }
+        }
+    };
+    note.save(app.bin);
 }
 
 // ---------------------------------------------------------------------------
@@ -106,34 +122,56 @@ fn info_plist(app: &AppInfo) -> String {
 }
 
 #[cfg(target_os = "macos")]
+pub fn program_path(app: &AppInfo) -> PathBuf {
+    bundle(app).join("Contents/MacOS").join(app.bin)
+}
+
+/// Puts one app in its bundle: the program from `program` (unless it is
+/// already there), its Info.plist and its icon from `icons`, laid out as
+/// `dist/icons` is, signed as one app and known to Launch Services.
+#[cfg(target_os = "macos")]
+pub fn place(app: &AppInfo, program: &Path, _entry: &str, icons: &Path) -> Result<(), String> {
+    // Update in place, so Spotlight keeps the bundle it already indexed.
+    let b = bundle(app);
+    if let Some(old) = former_bundle(app) {
+        std::fs::remove_dir_all(&old).map_err(io(old.display()))?;
+        println!("removed {}, now called {}", old.display(), app.name);
+    }
+    let contents = b.join("Contents");
+    let exe = program_path(app);
+    if program != exe {
+        copy(program, &exe)?;
+    }
+    std::fs::write(contents.join("Info.plist"), info_plist(app)).map_err(io("write Info.plist"))?;
+    let resources = contents.join("Resources");
+    std::fs::create_dir_all(&resources).map_err(io(resources.display()))?;
+    let iconset = icons.join(format!("macos/{}.iconset", app.id));
+    let icns = resources.join("AppIcon.icns");
+    let ok = Command::new("iconutil").arg("-c").arg("icns").arg(&iconset).arg("-o").arg(&icns).status().is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("warning: could not make {}; {} will have a generic icon", icns.display(), app.name);
+    }
+    // An ad-hoc signature, so macOS treats the bundle as one signed app.
+    // By default such a signature is identified by a hash of the binary,
+    // so every rebuild would look like a new app and lose its privacy
+    // permissions (screen recording, microphone). Naming the app ID as
+    // the requirement keeps them across reinstalls.
+    let requirement = format!("=designated => identifier \"{}\"", app.id);
+    try_run("codesign", &["--force", "--deep", "--sign", "-", "--identifier", app.id, "-r", &requirement, &b.to_string_lossy()]);
+    try_run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", &["-f", &b.to_string_lossy()]);
+    Ok(())
+}
+
+/// Nothing to refresh: Launch Services was told of each bundle.
+#[cfg(target_os = "macos")]
+pub fn refresh() {}
+
+#[cfg(target_os = "macos")]
 pub fn install() -> Result<(), String> {
     for app in apps() {
-        // Update in place, so Spotlight keeps the bundle it already indexed.
-        let b = bundle(app);
-        if let Some(old) = former_bundle(app) {
-            std::fs::remove_dir_all(&old).map_err(io(old.display()))?;
-            println!("removed {}, now called {}", old.display(), app.name);
-        }
-        let contents = b.join("Contents");
-        copy(&built(app.bin), &contents.join("MacOS").join(app.bin))?;
-        std::fs::write(contents.join("Info.plist"), info_plist(app)).map_err(io("write Info.plist"))?;
-        let resources = contents.join("Resources");
-        std::fs::create_dir_all(&resources).map_err(io(resources.display()))?;
-        let iconset = icons_dir().join(format!("macos/{}.iconset", app.id));
-        let icns = resources.join("AppIcon.icns");
-        let ok = Command::new("iconutil").arg("-c").arg("icns").arg(&iconset).arg("-o").arg(&icns).status().is_ok_and(|s| s.success());
-        if !ok {
-            eprintln!("warning: could not make {}; {} will have a generic icon", icns.display(), app.name);
-        }
-        // An ad-hoc signature, so macOS treats the bundle as one signed app.
-        // By default such a signature is identified by a hash of the binary,
-        // so every rebuild would look like a new app and lose its privacy
-        // permissions (screen recording, microphone). Naming the app ID as
-        // the requirement keeps them across reinstalls.
-        let requirement = format!("=designated => identifier \"{}\"", app.id);
-        try_run("codesign", &["--force", "--deep", "--sign", "-", "--identifier", app.id, "-r", &requirement, &b.to_string_lossy()]);
-        try_run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", &["-f", &b.to_string_lossy()]);
-        println!("installed {}", b.display());
+        place(app, &built(app.bin), "", &icons_dir())?;
+        record(app);
+        println!("installed {}", bundle(app).display());
     }
     println!("\nOpen them from Launchpad, or from {} in the Finder. Spotlight finds them within a minute or so.", app_dir().display());
     Ok(())
@@ -163,25 +201,53 @@ fn prefix() -> PathBuf {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn install() -> Result<(), String> {
+pub fn program_path(app: &AppInfo) -> PathBuf {
+    prefix().join("bin").join(app.bin)
+}
+
+/// Puts one app in place: the program from `program` (unless it is
+/// already there), its menu entry, whose text is `entry`, and its icons
+/// from `icons`, laid out as `dist/icons` is.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn place(app: &AppInfo, program: &Path, entry: &str, icons: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let prefix = prefix();
-    let bin = prefix.join("bin");
-    let share = prefix.join("share");
-    for app in apps() {
-        let exe = bin.join(app.bin);
-        copy(&built(app.bin), &exe)?;
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).map_err(io(exe.display()))?;
-        let entry = format!("{}.desktop", app.id);
-        copy(&root().join("dist/applications").join(&entry), &share.join("applications").join(&entry))?;
-        for px in crate::icons::SIZES {
-            let rel = format!("{px}x{px}/apps/{}.png", app.id);
-            copy(&icons_dir().join("hicolor").join(&rel), &share.join("icons/hicolor").join(&rel))?;
-        }
-        println!("installed {}", app.name);
+    let share = prefix().join("share");
+    let exe = program_path(app);
+    if program != exe {
+        copy(program, &exe)?;
     }
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).map_err(io(exe.display()))?;
+    let to = share.join("applications").join(format!("{}.desktop", app.id));
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir).map_err(io(dir.display()))?;
+    }
+    std::fs::write(&to, entry).map_err(io(to.display()))?;
+    for px in crate::icons::SIZES {
+        let rel = format!("{px}x{px}/apps/{}.png", app.id);
+        copy(&icons.join("hicolor").join(&rel), &share.join("icons/hicolor").join(&rel))?;
+    }
+    Ok(())
+}
+
+/// Has the desktop read the menu entries and icons again.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn refresh() {
+    let share = prefix().join("share");
     try_run("update-desktop-database", &[&share.join("applications").to_string_lossy()]);
     try_run("gtk-update-icon-cache", &["--force", "--ignore-theme-index", &share.join("icons/hicolor").to_string_lossy()]);
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn install() -> Result<(), String> {
+    let bin = prefix().join("bin");
+    for app in apps() {
+        let entry = root().join("dist/applications").join(format!("{}.desktop", app.id));
+        let entry = std::fs::read_to_string(&entry).map_err(io(entry.display()))?;
+        place(app, &built(app.bin), &entry, &icons_dir())?;
+        record(app);
+        println!("installed {}", app.name);
+    }
+    refresh();
     println!("\nThe apps are in your desktop's app menu. If they don't appear yet, log out and back in.");
     let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == bin));
     if !on_path {
@@ -250,32 +316,53 @@ fn ps_quote(p: &Path) -> String {
 }
 
 #[cfg(windows)]
-pub fn install() -> Result<(), String> {
+pub fn program_path(app: &AppInfo) -> PathBuf {
+    install_dir().join(format!("{}.exe", app.bin))
+}
+
+/// Puts one app in place: the program from `program` (unless it is
+/// already there), its icon from `icons`, laid out as `dist/icons` is,
+/// and its shortcut in the Start menu.
+#[cfg(windows)]
+pub fn place(app: &AppInfo, program: &Path, _entry: &str, icons: &Path) -> Result<(), String> {
     let dir = install_dir();
     let menu = start_menu();
     std::fs::create_dir_all(&menu).map_err(io(menu.display()))?;
+    let exe = program_path(app);
+    if program != exe {
+        copy(program, &exe)?;
+    }
+    let mut pngs = Vec::new();
+    for px in [16, 24, 32, 48, 64, 256] {
+        let png = icons.join(format!("hicolor/{px}x{px}/apps/{}.png", app.id));
+        pngs.push((px, std::fs::read(&png).map_err(io(png.display()))?));
+    }
+    let ico = dir.join(format!("{}.ico", app.bin));
+    write_ico(&pngs, &ico).map_err(io(ico.display()))?;
+    let _ = std::fs::remove_file(menu.join(format!("{}.lnk", app.former)));
+    let lnk = menu.join(format!("{}.lnk", app.name));
+    let script = format!(
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({lnk}); $s.TargetPath = {exe}; $s.IconLocation = {ico}; $s.WorkingDirectory = $env:USERPROFILE; $s.Save()",
+        lnk = ps_quote(&lnk),
+        exe = ps_quote(&exe),
+        ico = ps_quote(&ico),
+    );
+    let ok = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status().is_ok_and(|s| s.success());
+    if !ok {
+        return Err(format!("could not create the Start menu shortcut {}", lnk.display()));
+    }
+    Ok(())
+}
+
+/// Nothing to refresh: the Start menu reads its folder as it is.
+#[cfg(windows)]
+pub fn refresh() {}
+
+#[cfg(windows)]
+pub fn install() -> Result<(), String> {
     for app in apps() {
-        let exe = dir.join(format!("{}.exe", app.bin));
-        copy(&built(app.bin), &exe)?;
-        let mut pngs = Vec::new();
-        for px in [16, 24, 32, 48, 64, 256] {
-            let png = icons_dir().join(format!("hicolor/{px}x{px}/apps/{}.png", app.id));
-            pngs.push((px, std::fs::read(&png).map_err(io(png.display()))?));
-        }
-        let ico = dir.join(format!("{}.ico", app.bin));
-        write_ico(&pngs, &ico).map_err(io(ico.display()))?;
-        let _ = std::fs::remove_file(menu.join(format!("{}.lnk", app.former)));
-        let lnk = menu.join(format!("{}.lnk", app.name));
-        let script = format!(
-            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({lnk}); $s.TargetPath = {exe}; $s.IconLocation = {ico}; $s.WorkingDirectory = $env:USERPROFILE; $s.Save()",
-            lnk = ps_quote(&lnk),
-            exe = ps_quote(&exe),
-            ico = ps_quote(&ico),
-        );
-        let ok = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status().is_ok_and(|s| s.success());
-        if !ok {
-            return Err(format!("could not create the Start menu shortcut {}", lnk.display()));
-        }
+        place(app, &built(app.bin), "", &icons_dir())?;
+        record(app);
         println!("installed {}", app.name);
     }
     println!("\nThe apps are in the Start menu's Neo folder.");

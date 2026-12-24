@@ -106,11 +106,15 @@ impl<M> Commands<M> {
         self
     }
 
-    /// The commands every app has: its settings panel, opened and closed.
+    /// The commands every app has: its settings panel, opened and closed,
+    /// and its updates looked for, as the Neo Installer asks of an app it
+    /// has just updated so that the app's own Restart button shows at once.
     pub fn desktop(self, wrap: impl Fn(DesktopMsg) -> M + Send + Sync + Clone + 'static) -> Self {
         let close = wrap.clone();
+        let check = wrap.clone();
         self.add("settings", "Opens this app's settings.", move || wrap(DesktopMsg::OpenSettings))
             .add("settings.close", "Closes this app's settings.", move || close(DesktopMsg::CloseSettings))
+            .add("updates.check", "Looks for an update now, as Check Now in its settings does.", move || check(DesktopMsg::CheckForUpdates))
             .event("settings-changed", "", "The keys, rules or hooks in a settings file changed and were read again.")
     }
 
@@ -459,7 +463,7 @@ mod tests {
         assert!(c.resolve(&Invocation::new("test.nothing")).unwrap_err().contains("has no command test.nothing"));
         assert!(c.resolve(&Invocation::new("code.save")).unwrap_err().contains("another app's command"));
         assert!(c.resolve(&Invocation::new("script:runTests")).unwrap_err().contains("can't run scripts yet"));
-        assert_eq!(c.commands().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["test.save", "test.open", "test.picker", "test.settings", "test.settings.close"]);
+        assert_eq!(c.commands().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["test.save", "test.open", "test.picker", "test.settings", "test.settings.close", "test.updates.check"]);
         assert_eq!(c.events().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["test.saved", "test.settings-changed"]);
     }
 

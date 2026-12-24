@@ -81,17 +81,28 @@ pub fn render_all(out: &Path) -> Result<(), String> {
     let mut r = Renderer::headless(neo_theme::fonts::bundled())?;
     tray(&mut r, out).map_err(|e| e.to_string())?;
     for app in apps() {
-        let flat = scene(&mut r, app, false);
-        for px in SIZES {
-            save(&mut r, &flat, px, &out.join(format!("hicolor/{px}x{px}/apps/{}.png", app.id))).map_err(|e| e.to_string())?;
-        }
-        let mac = scene(&mut r, app, true);
-        for base in [16, 32, 128, 256, 512] {
-            let set = out.join(format!("macos/{}.iconset", app.id));
-            save(&mut r, &mac, base, &set.join(format!("icon_{base}x{base}.png"))).map_err(|e| e.to_string())?;
-            save(&mut r, &mac, base * 2, &set.join(format!("icon_{base}x{base}@2x.png"))).map_err(|e| e.to_string())?;
-        }
+        render(&mut r, app, out)?;
         println!("drew {}", app.id);
+    }
+    Ok(())
+}
+
+/// Draws one app's icons under `out`, laid out as [`render_all`] does.
+pub fn render_one(app: &AppInfo, out: &Path) -> Result<(), String> {
+    let mut r = Renderer::headless(neo_theme::fonts::bundled())?;
+    render(&mut r, app, out)
+}
+
+fn render(r: &mut Renderer, app: &AppInfo, out: &Path) -> Result<(), String> {
+    let flat = scene(r, app, false);
+    for px in SIZES {
+        save(r, &flat, px, &out.join(format!("hicolor/{px}x{px}/apps/{}.png", app.id))).map_err(|e| e.to_string())?;
+    }
+    let mac = scene(r, app, true);
+    for base in [16, 32, 128, 256, 512] {
+        let set = out.join(format!("macos/{}.iconset", app.id));
+        save(r, &mac, base, &set.join(format!("icon_{base}x{base}.png"))).map_err(|e| e.to_string())?;
+        save(r, &mac, base * 2, &set.join(format!("icon_{base}x{base}@2x.png"))).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
