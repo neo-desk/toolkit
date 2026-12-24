@@ -1,6 +1,6 @@
 # Neo
 
-The toolkit, and what every Neo app shares: `neo` and `neo-theme` (widgets, layout and the theme), `neo-desktop` (settings, notifications, the shared settings panel, and the updater), `neo-term` (the terminal widget), `neo-video` (playing a video, for Videos and NeoCap) and `neo-xtask` (installing, icons and releases). Each app is a repository of its own, which takes these at a tagged version:
+The toolkit, and what every Neo app shares: `neo` and `neo-theme` (widgets, layout and the theme), `neo-desktop` (settings, notifications, the shared settings panel, and the updater), `neo-term` (the terminal widget), `neo-video` (playing a video, for Videos and NeoCap), `neo-index` (how big every folder is, and what changed since: for NeoDisk, NeoShell and Apollo) and `neo-xtask` (installing, icons and releases). Each app is a repository of its own, which takes these at a tagged version:
 
 - [Files](https://github.com/neo-desk/files): `neo-files`
 - [NeoTerm](https://github.com/neo-desk/terminal): `neo-terminal`
@@ -44,7 +44,7 @@ blur = 24
 seconds = 5
 
 [windows]
-mode = "tiling"            # floating, tiling
+mode = "tiling"            # floating, tiling, scratchpad (on Neo's own desktop)
 layout = "master-stack"    # master-stack, columns, grid, monocle
 main-share = 0.55
 main-windows = 1

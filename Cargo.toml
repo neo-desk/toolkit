@@ -19,3 +19,4 @@ neo-desktop = { path = "crates/neo-desktop" }
 neo-term = { path = "crates/neo-term" }
 neo-video = { path = "crates/neo-video" }
 neo-xtask = { path = "crates/neo-xtask" }
+neo-index = { path = "crates/neo-index" }
