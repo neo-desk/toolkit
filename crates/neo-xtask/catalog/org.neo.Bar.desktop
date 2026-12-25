@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=NeoBar
+GenericName=Top Bar
+Comment=The bar along the top of Neo's own desktop: windows, clock, sound, network and battery
+Exec=neo-bar
+Icon=org.neo.Bar
+Terminal=false
+Categories=Utility;
+NoDisplay=true
+StartupNotify=false
+StartupWMClass=org.neo.Bar
