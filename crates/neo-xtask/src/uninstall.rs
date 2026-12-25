@@ -138,16 +138,22 @@ fn own_data(bin: &str) -> &'static [(&'static str, &'static str)] {
 
 /// The caches an app makes, which it makes again.
 fn caches(bin: &str, at: &Places) -> Vec<PathBuf> {
-    let (id_mac, name_linux, name_windows) = match bin {
-        "neo-files" => ("org.neo.Files", "neo-files", "NeoFiles"),
-        "neo-disk" => ("org.neo.Disk", "neo-disk", "NeoDisk"),
-        _ => return vec![],
+    // The indexes of the disks are NeoDisk's, NeoShell's and Apollo's alike:
+    // they go with any of them, and whichever is left makes them again.
+    let index = ("org.neo.Index", "neo-index", "Neo/index");
+    let made: &[(&str, &str, &str)] = match bin {
+        "neo-files" => &[("org.neo.Files", "neo-files", "NeoFiles")],
+        "neo-disk" => &[("org.neo.Disk", "neo-disk", "NeoDisk"), index],
+        "neo-shell" | "neo-apollo" => &[index],
+        _ => &[],
     };
-    match at.system {
-        System::Mac => vec![at.home.join("Library/Caches").join(id_mac)],
-        System::Linux => vec![at.cache.join(name_linux)],
-        System::Windows => vec![at.cache.join(name_windows)],
-    }
+    made.iter()
+        .map(|(mac, linux, windows)| match at.system {
+            System::Mac => at.home.join("Library/Caches").join(mac),
+            System::Linux => at.cache.join(linux),
+            System::Windows => at.cache.join(windows),
+        })
+        .collect()
 }
 
 /// The bundle identifier an app bundle's Info.plist gives.

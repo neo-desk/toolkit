@@ -160,6 +160,8 @@ fn fetch(zip: &Zip) -> Result<(), String> {
     let unpacked = run("tar", &["-xf".as_ref(), file.as_os_str(), "-C".as_ref(), dir.as_os_str(), "--strip-components=1".as_ref(), zip.folder.as_ref()])?;
     let _ = std::fs::remove_file(&file);
     if !unpacked.status.success() {
+        // Half a program would be taken for the whole of it next time.
+        let _ = std::fs::remove_dir_all(&dir);
         return Err(format!("{} could not be unpacked: {}", zip.url, String::from_utf8_lossy(&unpacked.stderr).trim()));
     }
     Ok(())
