@@ -85,7 +85,7 @@ pub fn install(listing: &Listing, release: &Release) -> Result<Record, String> {
     update::install_from(listing.repo, release, listing.app.bin, &program)?;
     update::note_installed(listing.app.bin, &release.commit);
     if here.is_none() {
-        add_to_launcher(listing, &program)?;
+        add_to_launcher(listing, &program, &release.version)?;
     }
     Ok(Record::load(listing.app.bin).unwrap_or_else(|| Record::of_release(release, &program)))
 }
@@ -108,7 +108,7 @@ pub fn reinstall(listing: &Listing, with_data: bool) -> Result<Record, String> {
     let result = (|| {
         update::install_from(listing.repo, &release, listing.app.bin, &staged)?;
         crate::uninstall::uninstall(listing, with_data)?;
-        add_to_launcher(listing, &staged)?;
+        add_to_launcher(listing, &staged, &release.version)?;
         let record = Record::of_release(&release, &program);
         record.save(listing.app.bin);
         update::note_installed(listing.app.bin, &release.commit);
@@ -125,9 +125,9 @@ pub fn reinstall(listing: &Listing, with_data: bool) -> Result<Record, String> {
 /// Gives a newly installed app its place in the app launcher: its menu
 /// entry and icon on Linux, its bundle on macOS, its Start menu shortcut
 /// on Windows.
-fn add_to_launcher(listing: &Listing, program: &std::path::Path) -> Result<(), String> {
+fn add_to_launcher(listing: &Listing, program: &std::path::Path, version: &str) -> Result<(), String> {
     let icons = std::env::temp_dir().join(format!("neo-icons-{}-{}", listing.app.bin, std::process::id()));
-    let result = crate::icons::render_one(&listing.app, &icons).and_then(|()| crate::platform::place(&listing.app, program, listing.entry, &icons));
+    let result = crate::icons::render_one(&listing.app, &icons).and_then(|()| crate::platform::place(&listing.app, program, listing.entry, &icons, version));
     let _ = std::fs::remove_dir_all(&icons);
     crate::platform::refresh();
     result

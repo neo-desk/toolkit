@@ -18,12 +18,17 @@ pub struct AppPrefs {
     /// Whether an update is installed when the app starts, or only told
     /// of: `auto` under `[updates]`.
     pub auto_update: bool,
+    /// Whether an update found while the app runs is installed at once and
+    /// the app started again on it: `restart` under `[updates]`. For an app
+    /// that runs all the time, such as NeoShell, which is otherwise left on
+    /// the version it started with.
+    pub restart_after_update: bool,
 }
 
 impl Default for AppPrefs {
     fn default() -> Self {
         // An app installed from nightly stays on nightly until told otherwise.
-        Self { glass: true, channel: crate::update::Build::current().channel.unwrap_or_default(), auto_update: true }
+        Self { glass: true, channel: crate::update::Build::current().channel.unwrap_or_default(), auto_update: true, restart_after_update: false }
     }
 }
 
@@ -48,6 +53,7 @@ impl AppPrefs {
             glass: file.flag(&["glass"]).unwrap_or(d.glass),
             channel: file.text(&["updates", "channel"]).and_then(Channel::parse).unwrap_or(d.channel),
             auto_update: file.flag(&["updates", "auto"]).unwrap_or(d.auto_update),
+            restart_after_update: file.flag(&["updates", "restart"]).unwrap_or(d.restart_after_update),
         }
     }
 
@@ -83,6 +89,9 @@ impl AppPrefs {
         }
         if self.auto_update != d.auto_update || file.has(&["updates", "auto"]) {
             file.set(&["updates", "auto"], self.auto_update);
+        }
+        if self.restart_after_update != d.restart_after_update || file.has(&["updates", "restart"]) {
+            file.set(&["updates", "restart"], self.restart_after_update);
         }
     }
 
@@ -128,6 +137,15 @@ mod tests {
         let nightly = AppPrefs { channel: Channel::Nightly, auto_update: false, ..AppPrefs::default() };
         assert_eq!(AppPrefs::parse(&nightly.serialize()), nightly);
         assert_eq!(AppPrefs::parse("[updates]\nchannel = \"weekly\"").channel, Channel::Stable, "a channel Neo does not know is stable");
+    }
+
+    #[test]
+    fn restarting_after_an_update_is_off_unless_chosen() {
+        assert!(!AppPrefs::default().restart_after_update);
+        let on = AppPrefs::parse("[updates]\nrestart = true\n");
+        assert!(on.restart_after_update);
+        assert_eq!(AppPrefs::parse(&on.serialize()), on);
+        assert!(!AppPrefs::default().serialize().contains("restart"), "not written while it is the default");
     }
 
     #[test]

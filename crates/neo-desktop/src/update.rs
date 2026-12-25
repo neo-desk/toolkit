@@ -19,7 +19,8 @@
 //!
 //! A program that was not built for a channel (`cargo build` or `cargo
 //! run`) never updates itself: `cargo xtask install` and the release
-//! builds say which channel a build is for, through `NEO_CHANNEL`,
+//! builds say which channel a build is for, and which version of the app,
+//! through `NEO_CHANNEL`, `NEO_VERSION`,
 //! `NEO_COMMIT` and `NEO_BUILD_DATE` when it is compiled, and
 //! `NEO_REPOSITORY` names the GitHub repository it is released from. `NEO_UPDATES=off`
 //! in the environment turns updating off, and `NEO_UPDATE_URL` fetches
@@ -89,7 +90,9 @@ impl Build {
     pub fn current() -> Self {
         Self {
             channel: option_env!("NEO_CHANNEL").and_then(Channel::parse),
-            version: env!("CARGO_PKG_VERSION"),
+            // The app's own version, which `cargo xtask` stamps: this crate's
+            // is the toolkit's, which an app's release does not follow.
+            version: option_env!("NEO_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
             commit: option_env!("NEO_COMMIT").unwrap_or(""),
             date: option_env!("NEO_BUILD_DATE").unwrap_or(""),
         }
@@ -544,9 +547,12 @@ struct Updater {
     busy: bool,
     /// The first look is the one at startup, which installs.
     started: bool,
+    /// Whether an update found while running is installed and the app
+    /// started again on it.
+    restart: bool,
 }
 
-static UPDATER: Mutex<Updater> = Mutex::new(Updater { status: Status::Idle, channel: Channel::Stable, checked: None, busy: false, started: false });
+static UPDATER: Mutex<Updater> = Mutex::new(Updater { status: Status::Idle, channel: Channel::Stable, checked: None, busy: false, started: false, restart: false });
 
 fn updater() -> std::sync::MutexGuard<'static, Updater> {
     UPDATER.lock().unwrap_or_else(|e| e.into_inner())
@@ -575,9 +581,10 @@ pub fn status() -> Status {
 /// [`Desktop::poll`](crate::Desktop::poll): looks when the app starts, when
 /// its channel changes, and every [`CHECK_EVERY`] after. Returns true if
 /// the status changed since the last call.
-pub fn tick(app: &str, channel: Channel, auto: bool) -> bool {
+pub fn tick(app: &str, channel: Channel, auto: bool, restart: bool) -> bool {
     record_running(app);
     let mut u = updater();
+    u.restart = restart;
     let before = u.status.clone();
     if off().is_some() {
         return false;
@@ -594,8 +601,9 @@ pub fn tick(app: &str, channel: Channel, auto: bool) -> bool {
         u.checked = Some(Instant::now());
         u.status = Status::Checking;
         let app = app.to_owned();
-        // Installing is for when the app starts; later looks only say so.
-        std::thread::spawn(move || run(&app, channel, auto && first, auto, false));
+        // Installing is for when the app starts, and later looks only say
+        // so; unless the app is to start again on an update.
+        std::thread::spawn(move || run(&app, channel, (auto && first) || restart, auto, false));
     }
     u.status != before
 }
@@ -639,7 +647,57 @@ fn run(app: &str, channel: Channel, install_it: bool, auto: bool, asked: bool) {
     });
     let mut u = updater();
     u.busy = false;
+    let installed = matches!(outcome, Ok(Status::Installed(_)));
     u.status = outcome.unwrap_or_else(Status::Failed);
+    if installed && u.restart {
+        drop(u);
+        restart_now();
+    }
+}
+
+/// The program to start again on, and what it was started with.
+fn restart_command() -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    let exe = placed(std::env::current_exe().ok()?);
+    Some((exe.canonicalize().unwrap_or(exe), std::env::args_os().skip(1).collect()))
+}
+
+/// Where the program now in place is. Once the running program's file has
+/// been replaced, Linux names it with " (deleted)" on the end; the new
+/// program is at the name without it.
+fn placed(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => exe,
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn the_new_program_is_started_from_where_the_old_one_was() {
+        assert_eq!(placed(PathBuf::from("/home/a/.local/bin/neo-shell (deleted)")), PathBuf::from("/home/a/.local/bin/neo-shell"));
+        assert_eq!(placed(PathBuf::from("/home/a/.local/bin/neo-shell")), PathBuf::from("/home/a/.local/bin/neo-shell"));
+    }
+}
+
+/// Starts the app again on the program that is now in place: in place of
+/// this process where the system can, else as a new one, this one ending.
+fn restart_now() {
+    let Some((exe, args)) = restart_command() else { return };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = std::process::Command::new(&exe).args(&args).exec();
+        eprintln!("could not start {} again: {e}", exe.display());
+    }
+    #[cfg(not(unix))]
+    {
+        if std::process::Command::new(&exe).args(&args).spawn().is_ok() {
+            std::process::exit(0);
+        }
+    }
 }
 
 /// What an update is done to: the build running, where its program is,

@@ -128,7 +128,7 @@ pub fn manifest(dir: &Path, stamp: &Stamp) -> Result<(), String> {
         "# Neo {} release. The apps read this to update themselves.\nchannel = {}\nversion = {}\ncommit = {}\ndate = {}\n\n",
         stamp.channel.key(),
         quote(stamp.channel.key()),
-        quote(env!("CARGO_PKG_VERSION")),
+        quote(&crate::version()),
         quote(&stamp.commit),
         quote(&stamp.date)
     );
