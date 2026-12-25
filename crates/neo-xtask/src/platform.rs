@@ -22,8 +22,19 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(io(dir.display()))?;
     }
     // Replace rather than overwrite in place, so a running copy keeps working.
-    let _ = std::fs::remove_file(to);
-    std::fs::copy(from, to).map_err(io(format!("copy {} to {}", from.display(), to.display())))?;
+    // Windows will not remove a program that is running, but lets it be
+    // renamed: it is moved aside, and cleared away by a later install.
+    // (Named as an update names it, which is where uninstalling looks.)
+    let aside = to.with_file_name(format!("{}.old", to.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = std::fs::remove_file(&aside);
+    if std::fs::remove_file(to).is_err() {
+        let _ = std::fs::rename(to, &aside);
+    }
+    if let Err(e) = std::fs::copy(from, to) {
+        // The one that was there goes back, if it was only moved aside.
+        let _ = std::fs::rename(&aside, to);
+        return Err(io(format!("copy {} to {}", from.display(), to.display()))(e));
+    }
     Ok(())
 }
 
