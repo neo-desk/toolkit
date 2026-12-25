@@ -138,7 +138,15 @@ mod tests {
         // What is added is found by reading only the folder it was added to.
         std::thread::sleep(Duration::from_millis(30));
         std::fs::write(root.join("notes/old/c.md"), "three").unwrap();
-        let (index, how) = up_to_date(&cache, &root, &Progress::default());
+        let (mut index, mut how) = up_to_date(&cache, &root, &Progress::default());
+        // macOS is a moment behind in saying what has changed.
+        for _ in 0..50 {
+            if how != How::Refreshed(0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            (index, how) = up_to_date(&cache, &root, &Progress::default());
+        }
         assert!(matches!(how, How::Refreshed(n) if n >= 1), "{how:?}");
         let mut names: Vec<&str> = index.folder_at(&resolved(&root.join("notes/old"))).unwrap().files().map(|f| f.0).collect();
         names.sort_unstable();
