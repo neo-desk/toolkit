@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "neo-index"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libc",
  "neo-desktop",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "neo-video"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cc",
  "cpal",
