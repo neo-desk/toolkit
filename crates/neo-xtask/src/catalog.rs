@@ -254,8 +254,8 @@ pub const ALL: &[Listing] = &[
         AppInfo {
             bin: "neo-installer",
             id: "org.neo.Installer",
-            name: "Installer",
-            former: "Neo Installer",
+            name: "NeoToolbox",
+            former: "Installer",
             glyph: icons::PACKAGE,
             top: Color::hex(0x6FC3DF),
             bottom: Color::hex(0x2B6F9E),

@@ -52,7 +52,19 @@ fn tray(r: &mut Renderer, out: &Path) -> std::io::Result<()> {
     if has("neo-apollo") {
         apollo_tray(r, out)?;
     }
+    if has("neo-installer") {
+        installer_tray(r, out)?;
+    }
     Ok(())
+}
+
+/// NeoToolbox's place there: its own glyph, tinted by the system likewise.
+fn installer_tray(r: &mut Renderer, out: &Path) -> std::io::Result<()> {
+    let mut toolbox = Scene::new(Color::TRANSPARENT);
+    let glyph = r.text().layout(&neo_theme::icons::PACKAGE.0.to_string(), &TextStyle { size: 800.0, family: FontFamily::Icons, line_height: 1.0, ..Default::default() }, None);
+    let s = glyph.size();
+    toolbox.text(&glyph, Point::new(512.0 - s.w * 0.5, 512.0 - s.h * 0.5), Color::BLACK);
+    save(r, &toolbox, 44, &out.join("tray/installer.png"))
 }
 
 fn recorder_tray(r: &mut Renderer, out: &Path) -> std::io::Result<()> {
