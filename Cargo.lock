@@ -154,7 +154,7 @@ dependencies = [
 [[package]]
 name = "armature"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=cc80a9312b07987769dd04c2e63617902f33be00#cc80a9312b07987769dd04c2e63617902f33be00"
+source = "git+https://github.com/mcdearman/armature?rev=5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b#5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b"
 dependencies = [
  "arboard",
  "armature-frp",
@@ -175,12 +175,12 @@ dependencies = [
 [[package]]
 name = "armature-frp"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=cc80a9312b07987769dd04c2e63617902f33be00#cc80a9312b07987769dd04c2e63617902f33be00"
+source = "git+https://github.com/mcdearman/armature?rev=5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b#5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b"
 
 [[package]]
 name = "armature-render"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=cc80a9312b07987769dd04c2e63617902f33be00#cc80a9312b07987769dd04c2e63617902f33be00"
+source = "git+https://github.com/mcdearman/armature?rev=5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b#5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -1209,7 +1209,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.54.0",
 ]
 
 [[package]]
@@ -2222,7 +2222,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
