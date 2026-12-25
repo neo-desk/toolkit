@@ -363,6 +363,8 @@ mod tests {
         d
     }
 
+    // Paths are shown as a Mac writes them.
+    #[cfg(unix)]
     #[test]
     fn on_a_mac_every_copy_of_the_app_goes_and_its_data_only_when_asked() {
         let root = temp("mac");
