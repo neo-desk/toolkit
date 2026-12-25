@@ -19,6 +19,9 @@ pub struct Listing {
     pub repo: &'static str,
     /// Its freedesktop.org menu entry, as its repository has it.
     pub entry: &'static str,
+    /// The systems it is made for, as release file names begin
+    /// (`linux`); none for every system.
+    pub only_on: &'static [&'static str],
 }
 
 impl Listing {
@@ -30,6 +33,11 @@ impl Listing {
     /// The kind of app it is: the menu entry's generic name, `File Manager`.
     pub fn kind(&self) -> &'static str {
         self.field("GenericName").unwrap_or("")
+    }
+
+    /// Whether it is made for `platform`, as releases name it: `linux-x86_64`.
+    pub fn runs_on(&self, platform: &str) -> bool {
+        self.only_on.is_empty() || self.only_on.iter().any(|os| platform.split('-').next() == Some(os))
     }
 
     /// Its short name, as `neo run` and the settings files have it: `files`.
@@ -49,8 +57,20 @@ pub fn find(name: &str) -> Option<&'static Listing> {
     ALL.iter().find(|l| l.short().eq_ignore_ascii_case(name) || l.app.bin.eq_ignore_ascii_case(name) || l.app.name.eq_ignore_ascii_case(name))
 }
 
+/// The apps made for this computer's system, in the order the Installer
+/// shows them: every one but those made only for another (NeoBar, which is
+/// Neo's own Linux desktop's).
+pub fn here() -> impl Iterator<Item = &'static Listing> {
+    let platform = neo_desktop::update::platform();
+    ALL.iter().filter(move |l| l.runs_on(&platform))
+}
+
 const fn listing(app: AppInfo, repo: &'static str, entry: &'static str) -> Listing {
-    Listing { app, repo, entry }
+    Listing { app, repo, entry, only_on: &[] }
+}
+
+const fn listing_on(only_on: &'static [&'static str], app: AppInfo, repo: &'static str, entry: &'static str) -> Listing {
+    Listing { app, repo, entry, only_on }
 }
 
 /// Every Neo app, in the order the Installer shows them.
@@ -265,6 +285,23 @@ pub const ALL: &[Listing] = &[
         "https://github.com/neo-desk/installer",
         include_str!("../catalog/org.neo.Installer.desktop"),
     ),
+    // The bar along the top of Neo's own desktop, which is Linux's.
+    listing_on(
+        &["linux"],
+        AppInfo {
+            bin: "neo-bar",
+            id: "org.neo.Bar",
+            name: "NeoBar",
+            former: "NeoBar",
+            glyph: icons::LAYOUT_PANEL_TOP,
+            top: Color::hex(0x8A9BB5),
+            bottom: Color::hex(0x3B4A66),
+            ink: Color::WHITE,
+            background: true,
+        },
+        "https://github.com/neo-desk/bar",
+        include_str!("../catalog/org.neo.Bar.desktop"),
+    ),
 ];
 
 #[cfg(test)]
@@ -287,5 +324,16 @@ mod tests {
             assert_eq!(find(&l.app.name.to_uppercase()).map(|f| f.app.bin), Some(l.app.bin));
         }
         assert!(find("nothing").is_none());
+    }
+
+    #[test]
+    fn neobar_is_listed_on_linux_only() {
+        let bar = find("bar").expect("NeoBar is listed");
+        assert_eq!((bar.app.bin, bar.app.id, bar.repo), ("neo-bar", "org.neo.Bar", "https://github.com/neo-desk/bar"));
+        assert!(bar.runs_on("linux-x86_64") && bar.runs_on("linux-aarch64"));
+        assert!(!bar.runs_on("macos-aarch64") && !bar.runs_on("windows-x86_64"));
+        assert!(find("files").unwrap().runs_on("macos-aarch64"), "the others run everywhere");
+        assert_eq!(here().any(|l| l.app.bin == "neo-bar"), cfg!(target_os = "linux"));
+        assert_eq!(here().count(), ALL.len() - usize::from(!cfg!(target_os = "linux")));
     }
 }
