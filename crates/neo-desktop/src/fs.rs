@@ -99,6 +99,12 @@ pub fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
             copy_all(&entry.path(), &to.join(entry.file_name()))?;
         }
         Ok(())
+    } else if cfg!(unix) && meta.is_symlink() {
+        // A link is copied as a link, whatever it leads to. (Windows lets
+        // few programs make one, so there what it leads to is copied.)
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+        Ok(())
     } else {
         std::fs::copy(from, to).map(|_| ())
     }
@@ -442,6 +448,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_copied_as_a_link() {
+        let dir = std::env::temp_dir().join(format!("neo-copy-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("from/inside")).unwrap();
+        std::fs::write(dir.join("from/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink("a.txt", dir.join("from/file")).unwrap();
+        std::os::unix::fs::symlink("inside", dir.join("from/folder")).unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.join("from/broken")).unwrap();
+        copy_all(&dir.join("from"), &dir.join("to")).unwrap();
+        for (link, to) in [("file", "a.txt"), ("folder", "inside"), ("broken", "nowhere")] {
+            assert_eq!(std::fs::read_link(dir.join("to").join(link)).unwrap(), Path::new(to));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sizes() {

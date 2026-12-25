@@ -81,6 +81,11 @@ impl<M: Clone + 'static> Widget<M> for Scrim<M> {
         limits.max
     }
 
+    /// Tab goes round the panel's controls, not those behind it.
+    fn bars_focus(&self) -> bool {
+        true
+    }
+
     fn draw(&self, cx: &mut DrawCx) {
         let b = cx.bounds();
         // A new layer, so the dimming and the panel go over the text
@@ -93,7 +98,7 @@ impl<M: Clone + 'static> Widget<M> for Scrim<M> {
         match event {
             Event::PointerPressed { .. } => cx.emit(self.on_dismiss.clone()),
             Event::Key(k) if k.pressed && k.key == Key::Escape => cx.emit(self.on_dismiss.clone()),
-            // Tab still moves between the panel's controls.
+            // Tab moves between the panel's controls.
             Event::Key(k) if k.key == Key::Tab => return Status::Ignored,
             Event::PointerMoved { .. } | Event::PointerReleased { .. } | Event::Wheel { .. } | Event::Key(_) => {}
             _ => return Status::Ignored,
@@ -147,6 +152,19 @@ impl<M: 'static> Widget<M> for Sheet<M> {
 /// readable over anything, which a card on a glass window does not.
 pub fn sheet<M: 'static>(content: impl Into<Element<M>>, width: f32) -> Element<M> {
     Element::new(Sheet { content: [content.into()], width })
+}
+
+/// `view`, with `layer` over it if there is one: a menu, say. Either way
+/// the view keeps its place in the tree, first in a stack, as [`modal`]
+/// puts it too. Armature knows a widget by where it is, so a view that
+/// moved down a level whenever something opened over it would start
+/// afresh: its lists scrolled back to the top, its fields emptied.
+pub fn over<M: 'static>(view: impl Into<Element<M>>, layer: Option<Element<M>>) -> Element<M> {
+    let mut s = stack().width(Length::Fill).height(Length::Fill).push(view);
+    if let Some(layer) = layer {
+        s = s.push(layer);
+    }
+    s.into()
 }
 
 /// Shows a panel over `view`: what is behind is dimmed and out of reach,
@@ -229,4 +247,52 @@ fn update_rows<M: Clone + 'static>(desktop: &Desktop, wrap: impl Fn(DesktopMsg) 
             .into(),
     );
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo::testing::Harness;
+    use neo::Modifiers;
+
+    /// A button behind, and a panel with two in front of it.
+    #[derive(Default)]
+    struct Asking {
+        open: bool,
+        pressed: Vec<&'static str>,
+    }
+
+    impl App for Asking {
+        type Message = &'static str;
+
+        fn update(&mut self, m: &'static str) {
+            self.pressed.push(m);
+        }
+
+        fn view(&self) -> Element<&'static str> {
+            let behind = button("Behind").on_press("behind");
+            if !self.open {
+                return over(behind, None);
+            }
+            modal(behind, row().push(button("No").on_press("no")).push(button("Yes").on_press("yes")), 300.0, "away")
+        }
+    }
+
+    #[test]
+    fn tab_stays_inside_a_panel() {
+        let mut h = Harness::new(Asking { open: true, ..Asking::default() }, Size::new(500.0, 400.0)).expect("a GPU adapter is required for these tests");
+        for _ in 0..3 {
+            h.key(Key::Tab, Modifiers::default());
+            h.key(Key::Enter, Modifiers::default());
+        }
+        assert_eq!(h.app().pressed, ["no", "yes", "no"]);
+    }
+
+    #[test]
+    fn without_a_panel_tab_goes_everywhere() {
+        let mut h = Harness::new(Asking::default(), Size::new(500.0, 400.0)).expect("a GPU adapter is required for these tests");
+        h.key(Key::Tab, Modifiers::default());
+        h.key(Key::Enter, Modifiers::default());
+        assert_eq!(h.app().pressed, ["behind"]);
+    }
 }
