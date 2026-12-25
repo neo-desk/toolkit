@@ -154,6 +154,7 @@ dependencies = [
 [[package]]
 name = "armature"
 version = "0.1.0"
+source = "git+https://github.com/mcdearman/armature?rev=5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b#5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b"
 dependencies = [
  "arboard",
  "armature-frp",
@@ -174,10 +175,12 @@ dependencies = [
 [[package]]
 name = "armature-frp"
 version = "0.1.0"
+source = "git+https://github.com/mcdearman/armature?rev=5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b#5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b"
 
 [[package]]
 name = "armature-render"
 version = "0.1.0"
+source = "git+https://github.com/mcdearman/armature?rev=5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b#5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b"
 dependencies = [
  "bytemuck",
  "glyphon",
