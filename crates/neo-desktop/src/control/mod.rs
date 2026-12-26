@@ -116,8 +116,15 @@ impl<M> Commands<M> {
         self.add("settings", "Opens this app's settings.", move || wrap(DesktopMsg::OpenSettings))
             .add("settings.close", "Closes this app's settings.", move || close(DesktopMsg::CloseSettings))
             .add("updates.check", "Looks for an update now, as Check Now in its settings does.", move || check(DesktopMsg::CheckForUpdates))
-            .add("updates.restart", "Starts the app again on the version installed: at once, or once what would be lost is not, such as a recording.", move || restart(DesktopMsg::Restart))
+            .add("updates.restart", RESTART_HELP, move || restart(DesktopMsg::Restart))
             .event("settings-changed", "", "The keys, rules or hooks in a settings file changed and were read again.")
+    }
+
+    /// Only the command NeoToolbox's Restart button runs, for an app that
+    /// does not take [`Commands::desktop`]: `make` gives the message that
+    /// restarts it, which calls [`crate::update::restart_when_free`].
+    pub fn restart(self, make: impl Fn() -> M + Send + Sync + 'static) -> Self {
+        self.add("updates.restart", RESTART_HELP, make)
     }
 
     pub fn commands(&self) -> impl Iterator<Item = &CommandInfo> {
@@ -419,6 +426,9 @@ impl<M: Clone + Send + 'static> Control<M> {
     }
 }
 
+/// What NeoToolbox's Restart button does to a running app.
+const RESTART_HELP: &str = "Starts the app again on the version installed: at once, or once nothing would be lost, such as a recording or changes not saved.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +477,13 @@ mod tests {
         assert!(c.resolve(&Invocation::new("script:runTests")).unwrap_err().contains("can't run scripts yet"));
         assert_eq!(c.commands().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["test.save", "test.open", "test.picker", "test.settings", "test.settings.close", "test.updates.check", "test.updates.restart"]);
         assert_eq!(c.events().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["test.saved", "test.settings-changed"]);
+    }
+
+    #[test]
+    fn an_app_without_the_desktop_commands_can_still_be_restarted() {
+        let c = Commands::new("neo-test", "test").restart(|| Msg::Save);
+        assert_eq!(c.commands().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["test.updates.restart"]);
+        assert_eq!(c.resolve(&Invocation::new("test.updates.restart")), Ok(Msg::Save));
     }
 
     #[test]

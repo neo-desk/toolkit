@@ -562,6 +562,11 @@ impl Gate {
     fn due(&self) -> bool {
         self.waiting && self.hold.is_none()
     }
+
+    /// What a restart that was asked for waits for, while it waits.
+    fn waiting_for(&self) -> Option<String> {
+        self.hold.clone().filter(|_| self.waiting)
+    }
 }
 
 static GATE: std::sync::Mutex<Gate> = std::sync::Mutex::new(Gate { hold: None, waiting: false });
@@ -570,8 +575,9 @@ fn gate() -> std::sync::MutexGuard<'static, Gate> {
     GATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Holds restarts while `why` says what restarting now would lose ("the
-/// recording"), or lets them go ahead again with `None`. A restart asked
+/// Holds restarts while `why` says what has to happen first for nothing to
+/// be lost ("the recording is saved", "your changes are saved"), or lets
+/// them go ahead again with `None`. It reads after "restarts once". A restart asked
 /// for while held, from the app's Restart button, the Installer or
 /// restarting after an update, waits and goes ahead when the hold ends.
 pub fn hold_restart(why: Option<&str>) {
@@ -597,6 +603,12 @@ pub fn restart_when_free() -> Option<String> {
 /// [`Desktop::poll`]: crate::Desktop::poll
 pub fn restart_due() -> bool {
     gate().due()
+}
+
+/// What a restart that was asked for waits for, while it waits: shown in
+/// the app's settings beside the update that is installed.
+pub fn waiting_for() -> Option<String> {
+    gate().waiting_for()
 }
 
 /// Where updating stands, for showing in the app's settings.
@@ -630,6 +642,15 @@ impl Status {
             Status::Installing(r) => format!("Installing {}…", r.label()),
             Status::Installed(r) => format!("{} is installed. Restart {app} to use it.", capitalised(&r.label())),
             Status::Failed(e) => format!("Could not update: {e}."),
+        }
+    }
+
+    /// As [`Status::describe`], once a restart was asked for and waits for
+    /// `why` ("your changes are saved").
+    pub fn describe_waiting(&self, app: &str, why: &str) -> String {
+        match self {
+            Status::Installed(r) => format!("{} is installed. {} restarts once {why}, so that nothing is lost.", capitalised(&r.label()), capitalised(app)),
+            _ => self.describe(app),
         }
     }
 }
@@ -924,16 +945,28 @@ mod restart_gate_tests {
         let mut g = Gate::default();
         assert_eq!(g.ask(), None, "nothing holds it: at once");
         g.hold(Some("the recording".into()));
+        assert_eq!(g.waiting_for(), None, "held, but nothing asked to restart");
         assert_eq!(g.ask(), Some("the recording".into()), "held: it waits");
+        assert_eq!(g.waiting_for(), Some("the recording".into()));
         assert!(!g.due(), "not while held");
         g.hold(Some("the recording".into()));
         assert!(!g.due());
         g.hold(None);
         assert!(g.due(), "the hold is over: now");
+        assert_eq!(g.waiting_for(), None);
         let mut g = Gate::default();
         g.hold(Some("the recording".into()));
         g.hold(None);
         assert!(!g.due(), "nothing was asked, so nothing is due");
+    }
+
+    #[test]
+    fn settings_say_what_a_restart_waits_for() {
+        let r = Release { channel: Channel::Stable, version: "0.1.6".into(), commit: "abc".into(), date: String::new(), assets: vec![] };
+        let installed = Status::Installed(r.clone());
+        let label = capitalised(&r.label());
+        assert_eq!(installed.describe_waiting("the app", "your changes are saved"), format!("{label} is installed. The app restarts once your changes are saved, so that nothing is lost."));
+        assert_eq!(Status::UpToDate.describe_waiting("the app", "x"), Status::UpToDate.describe("the app"), "only an installed update waits");
     }
 
     #[test]

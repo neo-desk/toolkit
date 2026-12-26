@@ -222,7 +222,11 @@ fn update_rows<M: Clone + 'static>(desktop: &Desktop, wrap: impl Fn(DesktopMsg) 
     }
     let auto = wrap.clone();
     rows.push(setting("Install updates on startup", "Otherwise a notification says when there is one, and it is installed from here.", toggle(desktop.prefs.auto_update, move |on| auto(DesktopMsg::AutoUpdate(on)))));
+    // A restart asked for while the app holds it, such as with changes not
+    // saved: it says so, and pressing again would do nothing more.
+    let waiting = crate::update::waiting_for().filter(|_| matches!(status, Status::Installed(_)));
     let (label, message) = match status {
+        Status::Installed(_) if waiting.is_some() => ("Waiting", None),
         Status::Available(_) => ("Install", Some(DesktopMsg::InstallUpdate)),
         Status::Installed(_) => ("Restart", Some(DesktopMsg::Restart)),
         Status::Checking | Status::Installing(_) => ("Check Now", None),
@@ -242,7 +246,10 @@ fn update_rows<M: Clone + 'static>(desktop: &Desktop, wrap: impl Fn(DesktopMsg) 
             .spacing(16.0)
             .align(Align::Center)
             .width(Length::Fill)
-            .push(container(text(status.describe("the app")).role(TextRole::Caption).tone(tone)).width(Length::Fill))
+            .push(container(text(match &waiting {
+                Some(why) => status.describe_waiting("the app", why),
+                None => status.describe("the app"),
+            }).role(TextRole::Caption).tone(tone)).width(Length::Fill))
             .push(step)
             .into(),
     );
