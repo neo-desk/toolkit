@@ -348,6 +348,20 @@ mod tests {
         assert_eq!(ask(&prefix, &json!({ "run": format!("{prefix}.open"), "args": ["c.rs"] })), Ok(json!(true)));
         assert_eq!(from_net.recv().unwrap(), Msg::Open("c.rs".into()));
         assert!(ask("nothing-listens-here", &json!({ "hello": true })).unwrap_err().contains("is not running"));
+
+        // Started while the copy before it is still ending, as after a
+        // restart on Windows: it listens once that copy has gone.
+        let later = format!("{prefix}later");
+        let before = std::os::unix::net::UnixListener::bind(socket_path(&later)).unwrap();
+        let mut next = Control::with_shape(Commands::<Msg>::new("neo-ipc-test", &later), Default::default());
+        next.start_with(Arc::new(|_| true), true);
+        drop(before);
+        std::fs::remove_file(socket_path(&later)).unwrap();
+        let start = std::time::Instant::now();
+        while ask(&later, &json!({ "hello": true })).is_err() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "never listened");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

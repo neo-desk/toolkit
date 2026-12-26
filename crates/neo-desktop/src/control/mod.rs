@@ -307,7 +307,8 @@ impl<M: Clone + Send + 'static> Control<M> {
 
     /// Starts listening for the `neo` command line, and keeps the proxy
     /// to run hooks with. Call from `App::start`. Another copy of the app
-    /// already listening keeps the socket, and this one goes without.
+    /// already listening keeps the socket, and this one goes without, unless
+    /// that copy ends within 20 seconds.
     pub fn start(&mut self, proxy: Proxy<M>) {
         self.start_with(Arc::new(move |m| proxy.send(m)), true);
     }
@@ -318,6 +319,18 @@ impl<M: Clone + Send + 'static> Control<M> {
         let shared = Arc::new(Shared { commands: self.commands.clone(), shape: Mutex::new(self.shape.clone()), watchers: Mutex::new(vec![]), send });
         if listen && let Err(e) = ipc::serve(shared.clone()) {
             eprintln!("{}: not listening for `neo`: {e}", self.commands.prefix);
+            // The copy that has it may be ending, as the old one does just
+            // after a restart on Windows: listen once it has gone.
+            let (shared, prefix) = (shared.clone(), self.commands.prefix.clone());
+            let _ = std::thread::Builder::new().name(format!("neo-{prefix}-listen-later")).spawn(move || {
+                for _ in 0..80 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if ipc::serve(shared.clone()).is_ok() {
+                        eprintln!("{prefix}: listening for `neo` now");
+                        return;
+                    }
+                }
+            });
         }
         self.shared = Some(shared);
     }
