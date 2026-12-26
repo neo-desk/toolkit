@@ -21,6 +21,11 @@ interprocess = "2"
 # files to the Recycle Bin.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+# For finding and drawing the icons apps name, from the icon theme.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+resvg = { version = "0.45", default-features = false }
+
 [[example]]
 name = "stopwatch"
 # Its tests run with the crate's: `cargo test -p neo-desktop --example stopwatch`.
