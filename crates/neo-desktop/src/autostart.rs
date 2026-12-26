@@ -30,7 +30,6 @@ pub struct Entry<'a> {
 pub const SESSION_STARTS: [&str; 3] = ["org.neo.Launcher", "org.neo.Shell", "org.neo.Bar"];
 
 /// The line of a desktop entry that keeps it out of Neo's own session.
-#[cfg(unix)]
 const ELSEWHERE: &str = "NotShowIn=Neo;\n";
 
 /// Whether this app is one Neo's session starts itself.
