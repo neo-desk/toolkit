@@ -459,12 +459,50 @@ impl Record {
     }
 
     pub fn save_in(&self, state: &Path, app: &str) {
-        let _ = std::fs::create_dir_all(state);
-        // Written beside and moved into place, so a reader never sees half.
-        let to = state.join(format!("{app}.build"));
-        let tmp = state.join(format!(".{app}.build.{}", std::process::id()));
-        if std::fs::write(&tmp, self.encode()).is_ok() && std::fs::rename(&tmp, &to).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        write_whole(state, &format!("{app}.build"), &self.encode());
+    }
+
+    /// The build the running copy of `app` is, as it noted when it started:
+    /// older than what is installed once an update was put in place under it.
+    pub fn running(app: &str) -> Option<Self> {
+        Self::running_in(&state_dir(), app)
+    }
+
+    pub fn running_in(state: &Path, app: &str) -> Option<Self> {
+        Self::parse(&std::fs::read_to_string(state.join(format!("{app}.running"))).ok()?)
+    }
+
+    pub fn save_running_in(&self, state: &Path, app: &str) {
+        write_whole(state, &format!("{app}.running"), &self.encode());
+    }
+}
+
+/// Writes `name` in `state` beside and moves it into place, so a reader
+/// never sees half of it.
+fn write_whole(state: &Path, name: &str, text: &str) {
+    let _ = std::fs::create_dir_all(state);
+    let to = state.join(name);
+    let tmp = state.join(format!(".{name}.{}", std::process::id()));
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &to).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Why a restart of the running `app` that was asked for waits, if it does:
+/// what holds it, such as "the recording".
+pub fn waiting(app: &str) -> Option<String> {
+    waiting_in(&state_dir(), app)
+}
+
+pub fn waiting_in(state: &Path, app: &str) -> Option<String> {
+    std::fs::read_to_string(state.join(format!("{app}.waiting"))).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn note_waiting_in(state: &Path, app: &str, why: Option<&str>) {
+    match why {
+        Some(why) => write_whole(state, &format!("{app}.waiting"), why),
+        None => {
+            let _ = std::fs::remove_file(state.join(format!("{app}.waiting")));
         }
     }
 }
@@ -485,6 +523,10 @@ fn record_running_now(app: &str) {
         return;
     }
     let ours = Record::of_build(&Build::current(), &exe);
+    // What is running, for the Installer to tell when it is older than
+    // what is installed; and no restart waits in this new copy.
+    ours.save_running_in(&state_dir(), app);
+    note_waiting_in(&state_dir(), app, None);
     // An update put in place while this was running has already noted
     // itself; this program is the old one only if it is not at that path.
     if Record::load(app).is_some_and(|r| r == ours) {
@@ -495,6 +537,67 @@ fn record_running_now(app: &str) {
 
 // ---------------------------------------------------------------------------
 // The app's own updater, run in the background
+
+/// Whether the app may be restarted now. An app holds restarts while
+/// restarting would lose something, such as NeoCap while it records; a
+/// restart asked for meanwhile waits, and goes ahead once the hold ends.
+#[derive(Default)]
+struct Gate {
+    hold: Option<String>,
+    waiting: bool,
+}
+
+impl Gate {
+    /// Asks to restart: `None` to go ahead now, or what it waits for.
+    fn ask(&mut self) -> Option<String> {
+        self.waiting = self.hold.is_some();
+        self.hold.clone()
+    }
+
+    fn hold(&mut self, why: Option<String>) {
+        self.hold = why;
+    }
+
+    /// Whether a restart that waited may go ahead now.
+    fn due(&self) -> bool {
+        self.waiting && self.hold.is_none()
+    }
+}
+
+static GATE: std::sync::Mutex<Gate> = std::sync::Mutex::new(Gate { hold: None, waiting: false });
+
+fn gate() -> std::sync::MutexGuard<'static, Gate> {
+    GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Holds restarts while `why` says what restarting now would lose ("the
+/// recording"), or lets them go ahead again with `None`. A restart asked
+/// for while held, from the app's Restart button, the Installer or
+/// restarting after an update, waits and goes ahead when the hold ends.
+pub fn hold_restart(why: Option<&str>) {
+    gate().hold(why.map(str::to_owned));
+}
+
+/// Starts the app again on the program now in place, at once, or once what
+/// holds restarts is over: then it says what it waits for.
+pub fn restart_when_free() -> Option<String> {
+    let why = gate().ask();
+    match why {
+        None => restart(),
+        Some(why) => {
+            note_waiting_in(&state_dir(), &crate::AppPrefs::app_name(), Some(&why));
+            Some(why)
+        }
+    }
+}
+
+/// Whether a restart that waited may go ahead now; [`Desktop::poll`]
+/// then restarts the app.
+///
+/// [`Desktop::poll`]: crate::Desktop::poll
+pub fn restart_due() -> bool {
+    gate().due()
+}
 
 /// Where updating stands, for showing in the app's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -685,6 +788,11 @@ mod restart_tests {
 /// Starts the app again on the program that is now in place: in place of
 /// this process where the system can, else as a new one, this one ending.
 fn restart_now() {
+    if let Some(why) = gate().ask() {
+        // After what holds it: Desktop::poll restarts it then.
+        note_waiting_in(&state_dir(), &crate::AppPrefs::app_name(), Some(&why));
+        return;
+    }
     let Some((exe, args)) = restart_command() else { return };
     #[cfg(unix)]
     {
@@ -799,10 +907,49 @@ fn clean_up_after_windows() {
 
 /// Starts this app again, as the new program, and ends this one.
 pub fn restart() -> ! {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).args(std::env::args_os().skip(1)).stdin(Stdio::null()).spawn();
+    // From where the program is now: once Linux has seen it replaced, the
+    // running one is named as deleted.
+    if let Some((exe, args)) = restart_command() {
+        let _ = Command::new(exe).args(args).stdin(Stdio::null()).spawn();
     }
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod restart_gate_tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_waits_while_held_and_goes_ahead_when_the_hold_ends() {
+        let mut g = Gate::default();
+        assert_eq!(g.ask(), None, "nothing holds it: at once");
+        g.hold(Some("the recording".into()));
+        assert_eq!(g.ask(), Some("the recording".into()), "held: it waits");
+        assert!(!g.due(), "not while held");
+        g.hold(Some("the recording".into()));
+        assert!(!g.due());
+        g.hold(None);
+        assert!(g.due(), "the hold is over: now");
+        let mut g = Gate::default();
+        g.hold(Some("the recording".into()));
+        g.hold(None);
+        assert!(!g.due(), "nothing was asked, so nothing is due");
+    }
+
+    #[test]
+    fn the_running_build_and_a_waiting_restart_are_noted_beside_the_record() {
+        let dir = std::env::temp_dir().join(format!("neo-running-{}", std::process::id()));
+        let r = Record { channel: Some(Channel::Stable), version: "0.1.4".into(), commit: "abc".into(), date: "2026-12-26T00:00:00Z".into(), program: PathBuf::from("/x/neo-recorder") };
+        r.save_running_in(&dir, "neo-recorder");
+        assert_eq!(Record::running_in(&dir, "neo-recorder"), Some(r.clone()));
+        assert_eq!(Record::load_from(&dir, "neo-recorder"), None, "the installed record is apart");
+        assert_eq!(waiting_in(&dir, "neo-recorder"), None);
+        note_waiting_in(&dir, "neo-recorder", Some("the recording"));
+        assert_eq!(waiting_in(&dir, "neo-recorder"), Some("the recording".into()));
+        note_waiting_in(&dir, "neo-recorder", None);
+        assert_eq!(waiting_in(&dir, "neo-recorder"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

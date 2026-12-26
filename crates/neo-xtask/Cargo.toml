@@ -9,5 +9,6 @@ repository.workspace = true
 [dependencies]
 neo-theme.workspace = true
 neo-desktop.workspace = true
+serde_json = "1.0.151"
 armature-render.workspace = true
 sha2 = "0.10"
