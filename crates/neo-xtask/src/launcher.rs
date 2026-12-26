@@ -108,6 +108,13 @@ pub fn restart_waiting(listing: &Listing) -> Option<String> {
     update::waiting(listing.app.bin)
 }
 
+/// What restarting the running app warns of, if it does: a sentence or two
+/// to show before Restart is pressed a second time, as NeoTerm on Windows
+/// says that it can't always tell whether a command is running.
+pub fn restart_warning(listing: &Listing) -> Option<String> {
+    update::warning(listing.app.bin)
+}
+
 /// Asks the running app to start again on the version installed: it does
 /// at once, or once what it would lose is not, such as a recording.
 pub fn restart(listing: &Listing) -> Result<(), String> {

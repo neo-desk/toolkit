@@ -86,6 +86,10 @@ pub enum DesktopMsg {
     InstallUpdate,
     /// Starts the app again, to run an update that was installed.
     Restart,
+    /// Restart pressed in the settings of an app that warns of restarting
+    /// ([`update::warn_restart`]): the warning shows, with a button that
+    /// restarts.
+    AskRestart,
 }
 
 /// The settings an app follows: the desktop-wide appearance, reloaded when
@@ -103,6 +107,8 @@ pub struct Desktop {
     pub error: Option<String>,
     /// Where keeping this app up to date stands, as of the last poll.
     pub update: update::Status,
+    /// Whether Restart was pressed once and its warning shows.
+    pub restart_asked: bool,
 }
 
 impl Default for Desktop {
@@ -118,7 +124,7 @@ impl Desktop {
 
     /// As [`load`](Self::load), keeping this app's own settings in `path`.
     pub fn with_prefs_file(path: PathBuf) -> Self {
-        Self { appearance: Appearance::load(), stamp: Appearance::modified(), prefs: AppPrefs::load(&path), prefs_stamp: AppPrefs::modified(&path), prefs_path: path, settings_open: false, error: None, update: update::status() }
+        Self { appearance: Appearance::load(), stamp: Appearance::modified(), prefs: AppPrefs::load(&path), prefs_stamp: AppPrefs::modified(&path), prefs_path: path, settings_open: false, error: None, update: update::status(), restart_asked: false }
     }
 
     /// The theme for this app: the user's appearance settings, without
@@ -178,7 +184,10 @@ impl Desktop {
         match message {
             DesktopMsg::Poll => return self.poll(),
             DesktopMsg::OpenSettings => self.settings_open = true,
-            DesktopMsg::CloseSettings => self.settings_open = false,
+            DesktopMsg::CloseSettings => {
+                self.settings_open = false;
+                self.restart_asked = false;
+            }
             DesktopMsg::Glass(on) => {
                 self.prefs.glass = on;
                 self.save_prefs();
@@ -206,7 +215,12 @@ impl Desktop {
             // Not while the app holds restarts (NeoCap recording): then
             // once it stops.
             DesktopMsg::Restart => {
+                self.restart_asked = false;
                 update::restart_when_free();
+            }
+            DesktopMsg::AskRestart => {
+                self.restart_asked = true;
+                return true;
             }
         }
         false
@@ -248,6 +262,16 @@ mod tests {
         let path = std::env::temp_dir().join(format!("neo-desktop-{}-{name}", std::process::id())).join("app.conf");
         let _ = std::fs::remove_file(&path);
         (Desktop::with_prefs_file(path.clone()), path)
+    }
+
+    #[test]
+    fn a_restart_that_warns_is_asked_once_before_it_goes() {
+        let (mut d, _) = desktop("ask-restart");
+        assert!(!d.restart_asked);
+        assert!(d.update(DesktopMsg::AskRestart), "the settings change to show the warning");
+        assert!(d.restart_asked);
+        d.update(DesktopMsg::CloseSettings);
+        assert!(!d.restart_asked, "closing the settings takes the question back");
     }
 
     #[test]
