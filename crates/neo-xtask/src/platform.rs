@@ -207,7 +207,7 @@ pub fn uninstall() -> Result<(), String> {
 // Linux and other freedesktop.org systems
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn prefix() -> PathBuf {
+pub(crate) fn prefix() -> PathBuf {
     std::env::var_os("PREFIX").map(PathBuf::from).unwrap_or_else(|| home().join(".local"))
 }
 
@@ -294,7 +294,7 @@ fn install_dir() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn start_menu() -> PathBuf {
+pub(crate) fn start_menu() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home().join("AppData/Roaming")).join(r"Microsoft\Windows\Start Menu\Programs\Neo")
 }
 

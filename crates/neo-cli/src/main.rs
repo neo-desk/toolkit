@@ -191,10 +191,10 @@ fn check() -> Result<(), String> {
     }
 }
 
-/// The Neo apps `names` name, or, with none, every one.
+/// The Neo apps `names` name, or, with none, every one made for this system.
 fn listings(names: &[&str]) -> Result<Vec<&'static Listing>, String> {
     if names.is_empty() {
-        return Ok(catalog::ALL.iter().collect());
+        return Ok(catalog::here().collect());
     }
     names.iter().map(|n| catalog::find(n).ok_or_else(|| format!("there is no Neo app called {n}; `neo apps` lists them"))).collect()
 }
@@ -202,8 +202,7 @@ fn listings(names: &[&str]) -> Result<Vec<&'static Listing>, String> {
 fn apps() -> Result<(), String> {
     // Every app's release is looked at at once: one at a time is slow.
     let found: Vec<_> = std::thread::scope(|s| {
-        let looks: Vec<_> = catalog::ALL
-            .iter()
+        let looks: Vec<_> = catalog::here()
             .map(|l| {
                 s.spawn(move || {
                     let here = launcher::installed(l);
@@ -214,7 +213,7 @@ fn apps() -> Result<(), String> {
             .collect();
         looks.into_iter().map(|t| t.join().expect("a look at a release does not panic")).collect()
     });
-    let width = catalog::ALL.iter().map(|l| l.app.name.len()).max().unwrap_or(0);
+    let width = catalog::here().map(|l| l.app.name.len()).max().unwrap_or(0);
     for (l, channel, latest, here) in found {
         let installed = match &here {
             None => "not installed".to_owned(),
