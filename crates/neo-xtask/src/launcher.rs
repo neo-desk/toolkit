@@ -102,7 +102,8 @@ fn due(running: Option<&Record>, installed: Option<&Record>) -> bool {
 }
 
 /// What a restart of the running app that was asked for waits for, if it
-/// does: "the recording", for NeoCap while it records.
+/// does, as a clause read after "restarts once": "your changes are saved".
+/// NeoCap 0.1.5 says only "the recording".
 pub fn restart_waiting(listing: &Listing) -> Option<String> {
     update::waiting(listing.app.bin)
 }
