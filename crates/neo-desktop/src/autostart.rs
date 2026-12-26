@@ -29,6 +29,10 @@ pub struct Entry<'a> {
 /// item there would make two of each.
 pub const SESSION_STARTS: [&str; 3] = ["org.neo.Launcher", "org.neo.Shell", "org.neo.Bar"];
 
+/// The line of a desktop entry that keeps it out of Neo's own session.
+#[cfg(unix)]
+const ELSEWHERE: &str = "NotShowIn=Neo;\n";
+
 /// Whether this app is one Neo's session starts itself.
 pub fn session_starts(id: &str) -> bool {
     SESSION_STARTS.contains(&id)
@@ -83,7 +87,7 @@ fn contents(e: &Entry) -> String {
         // Desktop entries quote arguments with double quotes.
         let quote = |a: &str| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""));
         let exec: Vec<String> = std::iter::once(program.as_ref()).chain(e.args.iter().copied()).map(quote).collect();
-        let elsewhere = if session_starts(e.id) { "NotShowIn=Neo;\n" } else { "" };
+        let elsewhere = if session_starts(e.id) { ELSEWHERE } else { "" };
         format!("[Desktop Entry]\nType=Application\nName={}\nExec={}\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n{elsewhere}", e.name, exec.join(" "))
     }
 }
@@ -140,11 +144,12 @@ pub fn set_declined(id: &str, declined: bool) -> std::io::Result<()> {
 }
 
 /// Whether the app is set to start at login exactly as `e` describes. A
-/// startup item that points at an older copy of the program counts as not set.
+/// startup item that points at an older copy of the program counts as not
+/// set; one from before the apps Neo's session starts said so does not.
 pub fn is_enabled(e: &Entry) -> bool {
     #[cfg(unix)]
     {
-        std::fs::read_to_string(file(e.id)).is_ok_and(|s| s == contents(e))
+        std::fs::read_to_string(file(e.id)).is_ok_and(|s| s.replace(ELSEWHERE, "") == contents(e).replace(ELSEWHERE, ""))
     }
     #[cfg(windows)]
     {
@@ -182,11 +187,16 @@ pub fn keep(e: &Entry, wanted: bool) -> std::io::Result<()> {
     if !wanted {
         return disable(e);
     }
-    if is_enabled(e) {
-        return Ok(());
-    }
     #[cfg(unix)]
-    if neo_session() && session_starts(e.id) && !file(e.id).exists() {
+    {
+        let there = std::fs::read_to_string(file(e.id));
+        // Another desktop's own business, where there is none; or just as it is to be.
+        if there.as_ref().is_ok_and(|s| *s == contents(e)) || there.is_err() && neo_session() && session_starts(e.id) {
+            return Ok(());
+        }
+    }
+    #[cfg(windows)]
+    if is_enabled(e) {
         return Ok(());
     }
     enable(e)
