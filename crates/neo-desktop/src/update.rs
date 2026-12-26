@@ -498,6 +498,25 @@ pub fn waiting_in(state: &Path, app: &str) -> Option<String> {
     std::fs::read_to_string(state.join(format!("{app}.waiting"))).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+/// What restarting the running `app` warns of, if it does: what a Restart
+/// button says before it is pressed a second time.
+pub fn warning(app: &str) -> Option<String> {
+    warning_in(&state_dir(), app)
+}
+
+pub fn warning_in(state: &Path, app: &str) -> Option<String> {
+    std::fs::read_to_string(state.join(format!("{app}.warning"))).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn note_warning_in(state: &Path, app: &str, warning: Option<&str>) {
+    match warning {
+        Some(warning) => write_whole(state, &format!("{app}.warning"), warning),
+        None => {
+            let _ = std::fs::remove_file(state.join(format!("{app}.warning")));
+        }
+    }
+}
+
 fn note_waiting_in(state: &Path, app: &str, why: Option<&str>) {
     match why {
         Some(why) => write_whole(state, &format!("{app}.waiting"), why),
@@ -527,6 +546,7 @@ fn record_running_now(app: &str) {
     // what is installed; and no restart waits in this new copy.
     ours.save_running_in(&state_dir(), app);
     note_waiting_in(&state_dir(), app, None);
+    note_warning_in(&state_dir(), app, None);
     // An update put in place while this was running has already noted
     // itself; this program is the old one only if it is not at that path.
     if Record::load(app).is_some_and(|r| r == ours) {
@@ -541,10 +561,16 @@ fn record_running_now(app: &str) {
 /// Whether the app may be restarted now. An app holds restarts while
 /// restarting would lose something, such as NeoCap while it records; a
 /// restart asked for meanwhile waits, and goes ahead once the hold ends.
+///
+/// An app can also warn of a restart it cannot tell is safe, such as
+/// NeoTerm on Windows, which cannot always see a command running: a Restart
+/// button then asks to be pressed a second time, and an update does not
+/// restart it by itself.
 #[derive(Default)]
 struct Gate {
     hold: Option<String>,
     waiting: bool,
+    warning: Option<String>,
 }
 
 impl Gate {
@@ -558,18 +584,46 @@ impl Gate {
         self.hold = why;
     }
 
-    /// Whether a restart that waited may go ahead now.
-    fn due(&self) -> bool {
-        self.waiting && self.hold.is_none()
+    /// Whether a restart that waited may go ahead now. Not if the app has
+    /// since come to warn of restarting, as NeoTerm on Windows does once a
+    /// program it waited for has ended and it can't tell what follows: the
+    /// restart then stops waiting, for the warning to be said.
+    fn due(&mut self) -> Waited {
+        if !self.waiting || self.hold.is_some() {
+            return Waited::No;
+        }
+        if self.warning.is_some() {
+            self.waiting = false;
+            return Waited::Warned;
+        }
+        Waited::Now
     }
 
     /// What a restart that was asked for waits for, while it waits.
     fn waiting_for(&self) -> Option<String> {
         self.hold.clone().filter(|_| self.waiting)
     }
+
+    /// Sets the warning, and says whether it changed.
+    fn warn(&mut self, warning: Option<String>) -> bool {
+        let changed = self.warning != warning;
+        self.warning = warning;
+        changed
+    }
+
+    fn warning(&self) -> Option<String> {
+        self.warning.clone()
+    }
+
+    /// Whether an update may restart the app with nobody pressing Restart:
+    /// not while it warns of a restart. (While it holds restarts, the
+    /// restart waits, as one that was pressed does.)
+    fn may_restart_unasked(&self) -> bool {
+        self.warning.is_none()
+    }
 }
 
-static GATE: std::sync::Mutex<Gate> = std::sync::Mutex::new(Gate { hold: None, waiting: false });
+static GATE: std::sync::Mutex<Gate> = std::sync::Mutex::new(Gate { hold: None, waiting: false, warning: None });
 
 fn gate() -> std::sync::MutexGuard<'static, Gate> {
     GATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -584,8 +638,29 @@ pub fn hold_restart(why: Option<&str>) {
     gate().hold(why.map(str::to_owned));
 }
 
+/// Warns that restarting could lose something the app cannot tell is there,
+/// in a sentence or two said beside a Restart button ("On Windows, NeoTerm
+/// can't always tell…"), or stops warning with `None`. The app's own Restart
+/// button and NeoToolbox's then ask to be pressed again, and an update does
+/// not restart the app by itself. Cheap to call on every poll.
+pub fn warn_restart(warning: Option<&str>) {
+    let changed = gate().warn(warning.map(str::to_owned));
+    let app = crate::AppPrefs::app_name();
+    // Written again if gone: another copy of the app may have taken it
+    // away as it started or stopped warning, or writing it failed.
+    if changed || (warning.is_some() && warning_in(&state_dir(), &app).is_none()) {
+        note_warning_in(&state_dir(), &app, warning);
+    }
+}
+
+/// What restarting the app warns of, if it does: see [`warn_restart`].
+pub fn restart_warning() -> Option<String> {
+    gate().warning()
+}
+
 /// Starts the app again on the program now in place, at once, or once what
-/// holds restarts is over: then it says what it waits for.
+/// holds restarts is over: then it says what it waits for. A Restart button
+/// that warns of the restart ([`restart_warning`]) has done so before this.
 pub fn restart_when_free() -> Option<String> {
     let why = gate().ask();
     match why {
@@ -597,12 +672,28 @@ pub fn restart_when_free() -> Option<String> {
     }
 }
 
+/// What became of a restart that waited, as of now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// Nothing waits, or it still does.
+    No,
+    /// What held it is over: restart now.
+    Now,
+    /// What held it is over, but the app now warns of restarting: it no
+    /// longer waits, and its warning is to be shown for a second press.
+    Warned,
+}
+
 /// Whether a restart that waited may go ahead now; [`Desktop::poll`]
 /// then restarts the app.
 ///
 /// [`Desktop::poll`]: crate::Desktop::poll
-pub fn restart_due() -> bool {
-    gate().due()
+pub fn restart_due() -> Waited {
+    let due = gate().due();
+    if due == Waited::Warned {
+        note_waiting_in(&state_dir(), &crate::AppPrefs::app_name(), None);
+    }
+    due
 }
 
 /// What a restart that was asked for waits for, while it waits: shown in
@@ -775,7 +866,11 @@ fn run(app: &str, channel: Channel, install_it: bool, auto: bool, asked: bool) {
     u.status = outcome.unwrap_or_else(Status::Failed);
     if installed && u.restart {
         drop(u);
-        restart_now();
+        // Not while it warns of the restart: its Restart button is pressed
+        // for that, and it is the next to say so.
+        if gate().may_restart_unasked() {
+            restart_now();
+        }
     }
 }
 
@@ -948,16 +1043,16 @@ mod restart_gate_tests {
         assert_eq!(g.waiting_for(), None, "held, but nothing asked to restart");
         assert_eq!(g.ask(), Some("the recording".into()), "held: it waits");
         assert_eq!(g.waiting_for(), Some("the recording".into()));
-        assert!(!g.due(), "not while held");
+        assert_eq!(g.due(), Waited::No, "not while held");
         g.hold(Some("the recording".into()));
-        assert!(!g.due());
+        assert_eq!(g.due(), Waited::No);
         g.hold(None);
-        assert!(g.due(), "the hold is over: now");
+        assert_eq!(g.due(), Waited::Now, "the hold is over: now");
         assert_eq!(g.waiting_for(), None);
         let mut g = Gate::default();
         g.hold(Some("the recording".into()));
         g.hold(None);
-        assert!(!g.due(), "nothing was asked, so nothing is due");
+        assert_eq!(g.due(), Waited::No, "nothing was asked, so nothing is due");
     }
 
     #[test]
@@ -981,6 +1076,45 @@ mod restart_gate_tests {
         assert_eq!(waiting_in(&dir, "neo-recorder"), Some("the recording".into()));
         note_waiting_in(&dir, "neo-recorder", None);
         assert_eq!(waiting_in(&dir, "neo-recorder"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_warning_stops_an_automatic_restart_but_not_one_that_was_pressed() {
+        let mut g = Gate::default();
+        assert!(g.may_restart_unasked(), "nothing to warn of");
+        assert!(!g.warn(None), "no change");
+        assert!(g.warn(Some("NeoTerm can't tell".into())), "changed");
+        assert!(!g.warn(Some("NeoTerm can't tell".into())), "the same again is no change");
+        assert_eq!(g.warning(), Some("NeoTerm can't tell".into()));
+        assert!(!g.may_restart_unasked(), "an update does not restart it by itself");
+        assert_eq!(g.ask(), None, "pressed, and so already warned: at once");
+        assert!(g.warn(None));
+        assert!(g.may_restart_unasked(), "no longer warned of");
+    }
+
+    #[test]
+    fn a_restart_that_waited_goes_back_to_asking_if_the_app_then_warns() {
+        // NeoTerm on Windows: it waits for a program it sees, then, with
+        // that ended, can't tell what follows, and warns instead.
+        let mut g = Gate::default();
+        g.hold(Some("the command running in the terminal finishes".into()));
+        assert!(g.ask().is_some(), "waits");
+        g.hold(None);
+        g.warn(Some("NeoTerm can't tell".into()));
+        assert_eq!(g.due(), Waited::Warned, "not restarted: the warning is said, for a press to restart");
+        assert_eq!(g.waiting_for(), None, "no longer waiting");
+        assert_eq!(g.due(), Waited::No, "and said once");
+    }
+
+    #[test]
+    fn a_warning_is_noted_beside_the_record_for_neotoolbox() {
+        let dir = std::env::temp_dir().join(format!("neo-warning-{}", std::process::id()));
+        assert_eq!(warning_in(&dir, "neo-terminal"), None);
+        note_warning_in(&dir, "neo-terminal", Some("Restarting stops it."));
+        assert_eq!(warning_in(&dir, "neo-terminal"), Some("Restarting stops it.".into()));
+        note_warning_in(&dir, "neo-terminal", None);
+        assert_eq!(warning_in(&dir, "neo-terminal"), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
