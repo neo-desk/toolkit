@@ -90,6 +90,46 @@ pub fn install(listing: &Listing, release: &Release) -> Result<Record, String> {
     Ok(Record::load(listing.app.bin).unwrap_or_else(|| Record::of_release(release, &program)))
 }
 
+/// Whether the copy of the app that is running is an older build than the
+/// one installed, so that it starts on the new one when restarted: an
+/// update was put in place under it.
+pub fn restart_due(listing: &Listing, installed: &Installed) -> bool {
+    due(Record::running(listing.app.bin).as_ref(), installed.record.as_ref())
+}
+
+fn due(running: Option<&Record>, installed: Option<&Record>) -> bool {
+    matches!((running, installed), (Some(r), Some(i)) if (r.version.as_str(), r.commit.as_str()) != (i.version.as_str(), i.commit.as_str()))
+}
+
+/// What a restart of the running app that was asked for waits for, if it
+/// does: "the recording", for NeoCap while it records.
+pub fn restart_waiting(listing: &Listing) -> Option<String> {
+    update::waiting(listing.app.bin)
+}
+
+/// Asks the running app to start again on the version installed: it does
+/// at once, or once what it would lose is not, such as a recording.
+pub fn restart(listing: &Listing) -> Result<(), String> {
+    neo_desktop::control::ipc::ask(listing.short(), &serde_json::json!({ "run": format!("{}.updates.restart", listing.short()), "args": [] })).map(|_| ())
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    fn rec(version: &str, commit: &str) -> Record {
+        Record { channel: Some(neo_desktop::update::Channel::Stable), version: version.into(), commit: commit.into(), date: String::new(), program: PathBuf::from("/x") }
+    }
+
+    #[test]
+    fn a_restart_is_due_when_the_running_build_is_not_the_installed_one() {
+        assert!(due(Some(&rec("0.1.4", "aaa")), Some(&rec("0.1.5", "bbb"))));
+        assert!(!due(Some(&rec("0.1.5", "bbb")), Some(&rec("0.1.5", "bbb"))), "running what is installed");
+        assert!(!due(None, Some(&rec("0.1.5", "bbb"))), "an app too old to say what it runs");
+        assert!(!due(Some(&rec("0.1.4", "aaa")), None), "nothing known of what is installed");
+    }
+}
+
 /// Takes the app off this computer and puts `channel`'s release back, as
 /// if for the first time: every copy goes, from a release or built from
 /// source, under any of its names, and so do its settings and data when

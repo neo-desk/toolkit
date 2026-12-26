@@ -35,7 +35,7 @@ impl Default for AppPrefs {
 impl AppPrefs {
     /// The name this app's settings are kept under: its program's name.
     pub fn app_name() -> String {
-        std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_else(|| "app".into())
+        std::env::current_exe().ok().and_then(|p| name_of(&p)).unwrap_or_else(|| "app".into())
     }
 
     /// Where the settings of the app called `app` are kept.
@@ -119,6 +119,28 @@ impl AppPrefs {
         let mut file = File::open(path.to_owned());
         self.write(&mut file);
         file.save()
+    }
+}
+
+/// A program's name from its path. Once the running program's file has
+/// been replaced by an update, Linux names it with " (deleted)" on the end,
+/// which is not part of its name.
+fn name_of(exe: &std::path::Path) -> Option<String> {
+    let name = exe.file_name()?.to_string_lossy();
+    let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
+    let stem = std::path::Path::new(name).file_stem()?.to_string_lossy().into_owned();
+    Some(stem)
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn an_app_keeps_its_name_once_an_update_replaced_its_program() {
+        assert_eq!(name_of(std::path::Path::new("/home/a/.local/bin/neo-recorder")).as_deref(), Some("neo-recorder"));
+        assert_eq!(name_of(std::path::Path::new("/home/a/.local/bin/neo-recorder (deleted)")).as_deref(), Some("neo-recorder"));
+        assert_eq!(name_of(std::path::Path::new("C:/Neo/neo-recorder.exe")).as_deref(), Some("neo-recorder"));
     }
 }
 

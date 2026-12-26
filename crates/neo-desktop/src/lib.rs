@@ -156,6 +156,10 @@ impl Desktop {
         // Looks for updates when the app starts, when its channel
         // changes, and now and then after.
         update::tick(&AppPrefs::app_name(), self.prefs.channel, self.prefs.auto_update, self.prefs.restart_after_update);
+        // A restart asked for while something held it: that is over now.
+        if update::restart_due() {
+            update::restart();
+        }
         let status = update::status();
         if status != self.update {
             self.update = status;
@@ -199,7 +203,11 @@ impl Desktop {
                 update::install_now(&AppPrefs::app_name(), self.prefs.channel);
                 self.update = update::status();
             }
-            DesktopMsg::Restart => update::restart(),
+            // Not while the app holds restarts (NeoCap recording): then
+            // once it stops.
+            DesktopMsg::Restart => {
+                update::restart_when_free();
+            }
         }
         false
     }
