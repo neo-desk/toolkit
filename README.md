@@ -53,6 +53,14 @@ margin = 8
 new-window = "stack"       # stack, main
 float = ["System Settings"]
 
+[desktop]                  # Neo's own desktop, on Linux
+picture = "/home/me/dusk.png"  # its picture; without one, a backdrop of its own
+icon-theme = "Papirus"     # apps' icons; without one, GNOME's or KDE's choice
+
+[scratchpad]               # with windows.mode = "scratchpad"
+smallest = 0.22            # a window at the very edge, as a share of its size
+reach = 0.2                # how far in from each side windows shrink
+
 [trackpad]
 reverse-scrolling = true   # what is on screen follows the fingers
 
@@ -63,6 +71,8 @@ reverse-scrolling = false
 shell = true
 launcher = true
 ```
+
+Neo's own desktop starts the Launcher, NeoShell and NeoBar itself. Their login items say `NotShowIn=Neo;`, so only other desktops run them, and in a session of Neo's (`XDG_CURRENT_DESKTOP` names it, or `NEO_SOCKET` is set) they add none.
 
 Settings kept in the older `.conf` files, and NeoCode's `settings.json`, are brought over the first time they are read; the old files are left where they are.
 
