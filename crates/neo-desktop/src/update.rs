@@ -584,9 +584,19 @@ impl Gate {
         self.hold = why;
     }
 
-    /// Whether a restart that waited may go ahead now.
-    fn due(&self) -> bool {
-        self.waiting && self.hold.is_none()
+    /// Whether a restart that waited may go ahead now. Not if the app has
+    /// since come to warn of restarting, as NeoTerm on Windows does once a
+    /// program it waited for has ended and it can't tell what follows: the
+    /// restart then stops waiting, for the warning to be said.
+    fn due(&mut self) -> Waited {
+        if !self.waiting || self.hold.is_some() {
+            return Waited::No;
+        }
+        if self.warning.is_some() {
+            self.waiting = false;
+            return Waited::Warned;
+        }
+        Waited::Now
     }
 
     /// What a restart that was asked for waits for, while it waits.
@@ -635,8 +645,11 @@ pub fn hold_restart(why: Option<&str>) {
 /// not restart the app by itself. Cheap to call on every poll.
 pub fn warn_restart(warning: Option<&str>) {
     let changed = gate().warn(warning.map(str::to_owned));
-    if changed {
-        note_warning_in(&state_dir(), &crate::AppPrefs::app_name(), warning);
+    let app = crate::AppPrefs::app_name();
+    // Written again if gone: another copy of the app may have taken it
+    // away as it started or stopped warning, or writing it failed.
+    if changed || (warning.is_some() && warning_in(&state_dir(), &app).is_none()) {
+        note_warning_in(&state_dir(), &app, warning);
     }
 }
 
@@ -659,12 +672,28 @@ pub fn restart_when_free() -> Option<String> {
     }
 }
 
+/// What became of a restart that waited, as of now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// Nothing waits, or it still does.
+    No,
+    /// What held it is over: restart now.
+    Now,
+    /// What held it is over, but the app now warns of restarting: it no
+    /// longer waits, and its warning is to be shown for a second press.
+    Warned,
+}
+
 /// Whether a restart that waited may go ahead now; [`Desktop::poll`]
 /// then restarts the app.
 ///
 /// [`Desktop::poll`]: crate::Desktop::poll
-pub fn restart_due() -> bool {
-    gate().due()
+pub fn restart_due() -> Waited {
+    let due = gate().due();
+    if due == Waited::Warned {
+        note_waiting_in(&state_dir(), &crate::AppPrefs::app_name(), None);
+    }
+    due
 }
 
 /// What a restart that was asked for waits for, while it waits: shown in
@@ -1014,16 +1043,16 @@ mod restart_gate_tests {
         assert_eq!(g.waiting_for(), None, "held, but nothing asked to restart");
         assert_eq!(g.ask(), Some("the recording".into()), "held: it waits");
         assert_eq!(g.waiting_for(), Some("the recording".into()));
-        assert!(!g.due(), "not while held");
+        assert_eq!(g.due(), Waited::No, "not while held");
         g.hold(Some("the recording".into()));
-        assert!(!g.due());
+        assert_eq!(g.due(), Waited::No);
         g.hold(None);
-        assert!(g.due(), "the hold is over: now");
+        assert_eq!(g.due(), Waited::Now, "the hold is over: now");
         assert_eq!(g.waiting_for(), None);
         let mut g = Gate::default();
         g.hold(Some("the recording".into()));
         g.hold(None);
-        assert!(!g.due(), "nothing was asked, so nothing is due");
+        assert_eq!(g.due(), Waited::No, "nothing was asked, so nothing is due");
     }
 
     #[test]
@@ -1062,6 +1091,20 @@ mod restart_gate_tests {
         assert_eq!(g.ask(), None, "pressed, and so already warned: at once");
         assert!(g.warn(None));
         assert!(g.may_restart_unasked(), "no longer warned of");
+    }
+
+    #[test]
+    fn a_restart_that_waited_goes_back_to_asking_if_the_app_then_warns() {
+        // NeoTerm on Windows: it waits for a program it sees, then, with
+        // that ended, can't tell what follows, and warns instead.
+        let mut g = Gate::default();
+        g.hold(Some("the command running in the terminal finishes".into()));
+        assert!(g.ask().is_some(), "waits");
+        g.hold(None);
+        g.warn(Some("NeoTerm can't tell".into()));
+        assert_eq!(g.due(), Waited::Warned, "not restarted: the warning is said, for a press to restart");
+        assert_eq!(g.waiting_for(), None, "no longer waiting");
+        assert_eq!(g.due(), Waited::No, "and said once");
     }
 
     #[test]

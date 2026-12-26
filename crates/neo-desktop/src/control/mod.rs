@@ -116,7 +116,7 @@ impl<M> Commands<M> {
         self.add("settings", "Opens this app's settings.", move || wrap(DesktopMsg::OpenSettings))
             .add("settings.close", "Closes this app's settings.", move || close(DesktopMsg::CloseSettings))
             .add("updates.check", "Looks for an update now, as Check Now in its settings does.", move || check(DesktopMsg::CheckForUpdates))
-            .add("updates.restart", RESTART_HELP, move || restart(DesktopMsg::Restart))
+            .add("updates.restart", RESTART_HELP, move || restart(DesktopMsg::RestartNow))
             .event("settings-changed", "", "The keys, rules or hooks in a settings file changed and were read again.")
     }
 

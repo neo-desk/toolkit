@@ -84,12 +84,23 @@ pub enum DesktopMsg {
     AutoUpdate(bool),
     CheckForUpdates,
     InstallUpdate,
-    /// Starts the app again, to run an update that was installed.
+    /// Restart pressed in the app's settings: starts the app again, to run
+    /// an update that was installed, or first shows what restarting warns
+    /// of, if it does and that is not showing ([`DesktopMsg::AskRestart`]).
     Restart,
+    /// Starts the app again now, or once what holds restarts is over, as
+    /// NeoToolbox asks once it has said any warning itself.
+    RestartNow,
     /// Restart pressed in the settings of an app that warns of restarting
     /// ([`update::warn_restart`]): the warning shows, with a button that
     /// restarts.
     AskRestart,
+}
+
+/// Whether Restart pressed in the settings shows the warning first: when
+/// the app warns of restarting and the warning is not already showing.
+fn asks_first(warns: bool, asked: bool) -> bool {
+    warns && !asked
 }
 
 /// The settings an app follows: the desktop-wide appearance, reloaded when
@@ -109,6 +120,8 @@ pub struct Desktop {
     pub update: update::Status,
     /// Whether Restart was pressed once and its warning shows.
     pub restart_asked: bool,
+    /// What a restart waits for and warns of, as of the last poll.
+    restart_said: (Option<String>, Option<String>),
 }
 
 impl Default for Desktop {
@@ -124,7 +137,7 @@ impl Desktop {
 
     /// As [`load`](Self::load), keeping this app's own settings in `path`.
     pub fn with_prefs_file(path: PathBuf) -> Self {
-        Self { appearance: Appearance::load(), stamp: Appearance::modified(), prefs: AppPrefs::load(&path), prefs_stamp: AppPrefs::modified(&path), prefs_path: path, settings_open: false, error: None, update: update::status(), restart_asked: false }
+        Self { appearance: Appearance::load(), stamp: Appearance::modified(), prefs: AppPrefs::load(&path), prefs_stamp: AppPrefs::modified(&path), prefs_path: path, settings_open: false, error: None, update: update::status(), restart_asked: false, restart_said: (None, None) }
     }
 
     /// The theme for this app: the user's appearance settings, without
@@ -163,8 +176,20 @@ impl Desktop {
         // changes, and now and then after.
         update::tick(&AppPrefs::app_name(), self.prefs.channel, self.prefs.auto_update, self.prefs.restart_after_update);
         // A restart asked for while something held it: that is over now.
-        if update::restart_due() {
-            update::restart();
+        // Or the app now warns of restarting: the warning shows instead.
+        match update::restart_due() {
+            update::Waited::Now => update::restart(),
+            update::Waited::Warned => {
+                self.restart_asked = true;
+                changed = true;
+            }
+            update::Waited::No => {}
+        }
+        // What the Restart button says changes with these too.
+        let restart = (update::waiting_for(), update::restart_warning());
+        if restart != self.restart_said {
+            self.restart_said = restart;
+            changed = true;
         }
         let status = update::status();
         if status != self.update {
@@ -214,7 +239,12 @@ impl Desktop {
             }
             // Not while the app holds restarts (NeoCap recording): then
             // once it stops.
-            DesktopMsg::Restart => {
+            // A button drawn before the app came to warn still says Restart.
+            DesktopMsg::Restart if asks_first(update::restart_warning().is_some(), self.restart_asked) => {
+                self.restart_asked = true;
+                return true;
+            }
+            DesktopMsg::Restart | DesktopMsg::RestartNow => {
                 self.restart_asked = false;
                 update::restart_when_free();
             }
@@ -262,6 +292,13 @@ mod tests {
         let path = std::env::temp_dir().join(format!("neo-desktop-{}-{name}", std::process::id())).join("app.conf");
         let _ = std::fs::remove_file(&path);
         (Desktop::with_prefs_file(path.clone()), path)
+    }
+
+    #[test]
+    fn restart_pressed_on_a_button_drawn_before_the_warning_asks_first() {
+        assert!(asks_first(true, false), "warns, not shown yet: show it");
+        assert!(!asks_first(true, true), "shown: the press restarts");
+        assert!(!asks_first(false, false), "nothing to warn of");
     }
 
     #[test]
