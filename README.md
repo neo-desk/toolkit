@@ -135,6 +135,8 @@ Commands::new("neo-code", "code")
 
 The types are `unit`, `bool`, `number`, `integer`, `text`, `path`, `url`, `time`, `image`, `file`, `json` and `any`, with `list T`, records `{a: T, b?: T}` and words joined by `|` (`auto|light|dark`); see `neo_desktop::control::schema`. A query's message holds a `Reply`; a reactive app answers through `Shared::answer`, and `neo run` prints the answer. `neo list commands APP --json` gives each command's arguments as JSON Schema. Argument text without a `:` (`PATH [LINE]`) still works, read as it comes, for apps not yet typed.
 
+`neo-flow` runs flows: apps' events and commands, programs, timers and small combinators wired together in a `NAME.flow.toml` in the settings folder's `flows/`, and run in the background (`cargo install --path crates/neo-flow`). Each run is logged in SQLite, so `neo flow log NAME` shows every value and task, and a run cut short by a crash resumes without running again what had finished. `neo flow list`, `enable`, `run`, `status`, `stop` and `check` drive it. The format, the node kinds and their ports are described in `crates/neo-flow/src/graph.rs`; this is phase 1 of Neo Flow, and the node editor comes next.
+
 Scripts, which would call commands and wait for events in a language rather than a file, are to be written in Idyll; see `docs/design/plugins-and-config.md`.
 
 ## Updates
