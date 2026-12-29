@@ -25,7 +25,7 @@ use neo::frp::{Behavior, Event, Mut};
 use neo::{Element, Inputs, Outputs, Theme};
 use serde_json::Value;
 
-use crate::control::{Commands, Control};
+use crate::control::{Commands, Control, Reply};
 use crate::{Desktop, DesktopMsg};
 
 /// How often the settings files are looked at.
@@ -97,6 +97,18 @@ impl<M: Clone + Send + 'static> Shared<M> {
         let control = self.control.clone();
         let name = name.to_owned();
         event.listen(move |v| control.with(|c| c.emit(&name, fields(v)))).forever();
+    }
+
+    /// Answers each query in `asked` (the [`Reply`] its message holds)
+    /// with what `give` makes of `value` as it stands at that moment: how a
+    /// reactive app answers [`Commands::query`] commands.
+    ///
+    /// ```ignore
+    /// let asked = io.ui.filter_map(|m| if let Msg::Time(r) = m { Some(r) } else { None });
+    /// shared.answer(&asked, &elapsed, |seconds| json!(seconds));
+    /// ```
+    pub fn answer<T: Clone + 'static>(&self, asked: &Event<Reply>, value: &Behavior<T>, give: impl Fn(&T) -> Value + 'static) {
+        asked.snapshot(value, |reply, v| (reply, v)).listen(move |(reply, v)| reply.send(give(&v))).forever();
     }
 
     /// Gives `out` Neo's look for the desktop's appearance, and the

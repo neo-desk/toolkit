@@ -17,7 +17,7 @@ use neo::frp::{Behavior, Event};
 use neo::prelude::*;
 use neo::{Inputs, Outputs, Reactive, Size};
 use neo_desktop::config::{self, File};
-use neo_desktop::control::Commands;
+use neo_desktop::control::{Commands, Effect};
 use neo_desktop::live::{Known, KnownExt, Live};
 use neo_desktop::reactive::Shared;
 use neo_desktop::{Desktop, DesktopMsg};
@@ -53,10 +53,13 @@ enum Msg {
 /// in its settings file or a hook; and what it says happened.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-frp-tour", "tour")
-        .with("page", "N", "Turns to page N (1 is the first).", |a| Ok(Msg::Page((a.number(0)? as usize).saturating_sub(1).min(PAGES.len() - 1))))
+        .with("page", "n: integer", "Turns to page N (1 is the first).", |a| Ok(Msg::Page((a.number(0)? as usize).saturating_sub(1).min(PAGES.len() - 1))))
+        .effect(Effect::Change)
         .add("ping", "Pings, as the Ping button does.", || Msg::Ping)
-        .with("say", "TEXT", "Shows TEXT on the Events out page.", |a| Ok(Msg::Say(a.text(0)?)))
-        .event("ping", "number", "Ping was pressed, or tour.ping run.")
+        .effect(Effect::Change)
+        .with("say", "text: text", "Shows TEXT on the Events out page.", |a| Ok(Msg::Say(a.text(0)?)))
+        .effect(Effect::Change)
+        .event("ping", "number: integer", "Ping was pressed, or tour.ping run.")
         .desktop(Msg::Desktop)
 }
 
