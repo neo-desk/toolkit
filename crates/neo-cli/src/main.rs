@@ -7,6 +7,7 @@
 //!     neo list commands code             what an app offers: arguments, results, effects, help
 //!     neo list apps                      the apps running now
 //!     neo config check                   read every settings file, and say what is wrong
+//!     neo flow run name-screenshots      start a run of a flow, in the running neo-flow
 //!     neo apps                           every Neo app, its version and whether there is an update
 //!     neo install files                  install an app from its releases, or update it
 //!     neo update                         update every app that has an update
@@ -38,6 +39,14 @@ Usage:
                                    or mistakes in its files; --json gives them as JSON Schema too
   neo list apps                    The apps running now
   neo config check                 Read every settings file and say what is wrong in them
+  neo flow list                    The flows (in the flows folder), and which are on and running
+  neo flow enable NAME [P=VALUE..] Turn a flow on, with values for its parameters
+  neo flow disable NAME            Turn a flow off, stopping its runs
+  neo flow run NAME [INPUT]        Start a run at the flow's manual nodes
+  neo flow status NAME             What the flow is doing, and its latest runs
+  neo flow log NAME [RUN]          Everything one run did (the latest, without RUN)
+  neo flow stop NAME | stop-all    Stop a flow's runs, or every run
+  neo flow check FILE              Read a flow's template and say what is wrong in it
   neo config path                  Where the settings files are
   neo apps                         Every Neo app: the version installed, and the newest on the
                                    channel it follows
@@ -71,6 +80,7 @@ fn main() -> ExitCode {
         ["list", what @ ("commands" | "events" | "keys" | "problems"), app] => list(what, app, false),
         ["list", what @ ("commands" | "events" | "keys" | "problems"), app, "--json"] | ["list", what @ ("commands" | "events" | "keys" | "problems"), "--json", app] => list(what, app, true),
         ["config", "check"] => check(),
+        ["flow", rest @ ..] => flow(rest),
         ["apps"] => apps(),
         ["install", names @ ..] if !names.is_empty() => install(names, true),
         ["update"] => install(&[], false),
@@ -176,6 +186,93 @@ fn list(what: &str, app: &str, as_json: bool) -> Result<(), String> {
             "keys" => println!("{:<24} {}", if s("mode").is_empty() { s("keys") } else { format!("[{}] {}", s("mode"), s("keys")) }, s("run")),
             _ => println!("{}", i.as_str().unwrap_or_default()),
         }
+    }
+    Ok(())
+}
+
+/// `neo flow …`: asks the running neo-flow.
+fn flow(words: &[&str]) -> Result<(), String> {
+    let ask = |command: &str, args: Value| match ipc::ask("flow", &json!({ "run": format!("flow.{command}"), "args": args })) {
+        Err(e) if e.contains("is not running") => Err("neo-flow is not running; start it with `neo-flow` (it is meant to start at login)".to_owned()),
+        other => other,
+    };
+    let at = |t: &Value| t.as_f64().map(|t| chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default()).unwrap_or_default();
+    let run_line = |r: &Value| format!("run {:<5} {:<8} {}  from {}{}", r["run"], r["state"].as_str().unwrap_or(""), at(&r["started"]), r["trigger"].as_str().unwrap_or(""), r["reason"].as_str().map(|w| format!(": {w}")).unwrap_or_default());
+    match words {
+        ["list"] => {
+            let Value::Array(flows) = ask("list", json!({}))? else { return Err("neo-flow answered with something that is not a list".into()) };
+            if flows.is_empty() {
+                println!("No flows. Put NAME.flow.toml in {}.", neo_desktop::config_dir().join("flows").display());
+            }
+            for f in flows {
+                println!("{:<24} {:<4} {} running  {}", f["name"].as_str().unwrap_or(""), if f["enabled"] == json!(true) { "on" } else { "off" }, f["running"], f["title"].as_str().unwrap_or(""));
+            }
+        }
+        ["enable", name, params @ ..] => {
+            let mut bound = serde_json::Map::new();
+            for p in params {
+                let (k, v) = p.split_once('=').ok_or_else(|| format!("{p}: give parameters as NAME=VALUE"))?;
+                bound.insert(k.to_owned(), arg(v));
+            }
+            let s = ask("enable", json!({ "name": name, "params": bound }))?;
+            println!("{name} is on. {}", s["title"].as_str().unwrap_or(""));
+        }
+        ["disable", name] => {
+            ask("disable", json!({ "name": name }))?;
+            println!("{name} is off.");
+        }
+        ["run", name, input @ ..] => {
+            let input = match input {
+                [] => json!({}),
+                [one] => arg(one),
+                more => json!(more),
+            };
+            let s = ask("start", json!({ "name": name, "input": input }))?;
+            for r in s["runs"].as_array().into_iter().flatten() {
+                println!("Started run {r} of {name}; `neo flow log {name} {r}` shows it.");
+            }
+        }
+        ["status", name] => {
+            let s = ask("status", json!({ "name": name }))?;
+            println!("{name}: {}", s["title"].as_str().unwrap_or(""));
+            println!("going: {}, tasks running: {}, waiting: {}", s["going"].as_array().map_or(0, Vec::len), s["tasks"].as_array().map_or(0, Vec::len), s["waiting"]);
+            s["runs"].as_array().into_iter().flatten().for_each(|r| println!("  {}", run_line(r)));
+        }
+        ["log", name, run @ ..] => {
+            let run = match run {
+                [] => Value::Null,
+                [r] => json!(r.parse::<i64>().map_err(|_| format!("{r} is not a run's number"))?),
+                _ => return Err("give one run's number".into()),
+            };
+            let d = ask("log", json!({ "name": name, "run": run }))?;
+            println!("{}", run_line(&d));
+            for f in d["firings"].as_array().into_iter().flatten() {
+                let outs = f["outputs"].as_object().map(|o| o.iter().map(|(k, v)| format!("{k}={}{}", v["value"], if v["trust"] == json!("trusted") { "" } else { " (untrusted)" })).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                println!("  {:<16} {outs}", f["node"].as_str().unwrap_or(""));
+            }
+            for t in d["tasks"].as_array().into_iter().flatten() {
+                let result = t["result"].as_object().map(|o| o.iter().filter(|(k, _)| *k != "done" && *k != "lines").map(|(k, v)| format!("{k}={}", v["value"])).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                println!("  task {:<11} {:<9} attempt {}  {result}", t["node"].as_str().unwrap_or(""), t["state"].as_str().unwrap_or(""), t["attempt"]);
+            }
+        }
+        ["stop", name] => {
+            let s = ask("stop", json!({ "name": name }))?;
+            println!("Stopped {} run(s) of {name}.", s["stopped"].as_array().map_or(0, Vec::len));
+        }
+        ["stop-all"] => {
+            let s = ask("stop-all", json!({}))?;
+            println!("Stopped {} run(s).", s["stopped"]);
+        }
+        ["check", file] => {
+            let c = ask("check", json!({ "path": absolute(file) }))?;
+            if c["ok"] == json!(true) {
+                println!("{file}: {} ({} nodes): no mistakes.", c["title"].as_str().unwrap_or(""), c["nodes"]);
+            } else {
+                c["problems"].as_array().into_iter().flatten().for_each(|p| println!("{}", p.as_str().unwrap_or("")));
+                return Err(format!("{file} has mistakes"));
+            }
+        }
+        _ => return Err(format!("That is not something neo flow does.\n\n{HELP}")),
     }
     Ok(())
 }
