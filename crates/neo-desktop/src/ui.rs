@@ -224,41 +224,74 @@ fn update_rows<M: Clone + 'static>(desktop: &Desktop, wrap: impl Fn(DesktopMsg) 
     rows.push(setting("Install updates on startup", "Otherwise a notification says when there is one, and it is installed from here.", toggle(desktop.prefs.auto_update, move |on| auto(DesktopMsg::AutoUpdate(on)))));
     // A restart asked for while the app holds it, such as with changes not
     // saved: it says so, and pressing again would do nothing more.
-    let waiting = crate::update::waiting_for().filter(|_| matches!(status, Status::Installed(_)));
-    let (label, message) = match status {
-        Status::Installed(_) if waiting.is_some() => ("Waiting", None),
-        Status::Available(_) => ("Install", Some(DesktopMsg::InstallUpdate)),
-        Status::Installed(_) => ("Restart", Some(DesktopMsg::Restart)),
-        Status::Checking | Status::Installing(_) => ("Check Now", None),
-        _ => ("Check Now", Some(DesktopMsg::CheckForUpdates)),
-    };
+    let waiting = crate::update::waiting_for();
+    let warning = crate::update::restart_warning();
+    let (label, message, said, tone) = restart_step(status, waiting.as_deref(), warning.as_deref(), desktop.restart_asked);
     let mut step = button(label).kind(if message.is_some() && label != "Check Now" { ButtonKind::Accent } else { ButtonKind::Raised });
     if let Some(m) = message {
         step = step.on_press(wrap(m));
     }
-    let tone = match status {
-        Status::Failed(_) => Tone::Bad,
-        Status::Available(_) | Status::Installed(_) => Tone::Accent,
-        _ => Tone::Muted,
-    };
     rows.push(
         row()
             .spacing(16.0)
             .align(Align::Center)
             .width(Length::Fill)
-            .push(container(text(match &waiting {
-                Some(why) => status.describe_waiting("the app", why),
-                None => status.describe("the app"),
-            }).role(TextRole::Caption).tone(tone)).width(Length::Fill))
+            .push(container(text(said).role(TextRole::Caption).tone(tone)).width(Length::Fill))
             .push(step)
             .into(),
     );
     rows
 }
 
+/// The button that takes the next step in keeping the app up to date, what
+/// it sends, and the line beside it. `waiting` is what a restart asked for
+/// waits for; `warning` what restarting warns of, shown once Restart was
+/// pressed (`asked`), when a second press restarts.
+fn restart_step(status: &crate::update::Status, waiting: Option<&str>, warning: Option<&str>, asked: bool) -> (&'static str, Option<DesktopMsg>, String, Tone) {
+    use crate::update::Status;
+    let tone = match status {
+        Status::Failed(_) => Tone::Bad,
+        Status::Available(_) | Status::Installed(_) => Tone::Accent,
+        _ => Tone::Muted,
+    };
+    let said = status.describe("the app");
+    match (status, waiting, warning) {
+        (Status::Installed(_), Some(why), _) => ("Waiting", None, status.describe_waiting("the app", why), tone),
+        (Status::Installed(_), None, Some(warning)) if asked => ("Restart Anyway", Some(DesktopMsg::Restart), format!("{warning} Press Restart Anyway to restart now."), Tone::Warn),
+        (Status::Installed(_), None, Some(_)) => ("Restart", Some(DesktopMsg::AskRestart), said, tone),
+        (Status::Installed(_), None, None) => ("Restart", Some(DesktopMsg::Restart), said, tone),
+        (Status::Available(_), _, _) => ("Install", Some(DesktopMsg::InstallUpdate), said, tone),
+        (Status::Checking | Status::Installing(_), _, _) => ("Check Now", None, said, tone),
+        _ => ("Check Now", Some(DesktopMsg::CheckForUpdates), said, tone),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_the_app_warns_of_asks_to_be_pressed_again() {
+        use crate::update::{Channel, Release, Status};
+        let r = Release { channel: Channel::Stable, version: "0.1.5".into(), commit: "abc".into(), date: String::new(), assets: vec![] };
+        let installed = Status::Installed(r);
+        let warn = "On Windows, NeoTerm can't always tell.";
+        let (label, msg, said, _) = restart_step(&installed, None, None, false);
+        assert_eq!((label, msg), ("Restart", Some(DesktopMsg::Restart)), "nothing to warn of: at once");
+        assert_eq!(said, installed.describe("the app"));
+        let (label, msg, said, _) = restart_step(&installed, None, Some(warn), false);
+        assert_eq!((label, msg), ("Restart", Some(DesktopMsg::AskRestart)), "warned of: the first press asks");
+        assert_eq!(said, installed.describe("the app"));
+        let (label, msg, said, tone) = restart_step(&installed, None, Some(warn), true);
+        assert_eq!((label, msg), ("Restart Anyway", Some(DesktopMsg::Restart)), "asked: the second press restarts");
+        assert_eq!(said, format!("{warn} Press Restart Anyway to restart now."));
+        assert_eq!(tone, Tone::Warn);
+        let (label, msg, said, _) = restart_step(&installed, Some("the command finishes"), Some(warn), true);
+        assert_eq!((label, msg), ("Waiting", None), "already waiting");
+        assert_eq!(said, installed.describe_waiting("the app", "the command finishes"));
+        let (label, msg, _, _) = restart_step(&Status::UpToDate, None, Some(warn), true);
+        assert_eq!((label, msg), ("Check Now", Some(DesktopMsg::CheckForUpdates)), "nothing installed: nothing to restart");
+    }
     use neo::testing::Harness;
     use neo::Modifiers;
 
