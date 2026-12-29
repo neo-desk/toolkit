@@ -4,7 +4,7 @@
 //!     neo run code.open src/main.rs      run a command in the running NeoCode
 //!     neo get code editor.tabSize        a setting as it stands, after rules
 //!     neo watch code saved               print events as they happen
-//!     neo list commands code             what an app offers, with help
+//!     neo list commands code             what an app offers: arguments, results, effects, help
 //!     neo list apps                      the apps running now
 //!     neo config check                   read every settings file, and say what is wrong
 //!     neo apps                           every Neo app, its version and whether there is an update
@@ -32,8 +32,10 @@ Usage:
                                    A setting as it stands, after per-machine blocks and the
                                    rules that hold for that path or project
   neo watch APP [EVENT...]         Print APP's events as they happen, one JSON object a line
-  neo list commands|events|keys|problems APP
-                                   What APP offers, the keys bound in it, or mistakes in its files
+  neo list commands|events|keys|problems APP [--json]
+                                   What APP offers, with each command's arguments, result and
+                                   what it does (read, change or outward), the keys bound in it,
+                                   or mistakes in its files; --json gives them as JSON Schema too
   neo list apps                    The apps running now
   neo config check                 Read every settings file and say what is wrong in them
   neo config path                  Where the settings files are
@@ -47,7 +49,9 @@ Usage:
                                    channel's release
 
 APP is an app's short name: code, files, recorder, shell, settings… (neo-code works too).
-An argument that reads as JSON (12, true, [1,2]) is passed as that; anything else as text.";
+An argument that reads as JSON (12, true, [1,2]) is passed as that; anything else as text.
+A command with typed arguments refuses one that does not fit, saying why; a command that
+answers with a value (a query) has it printed.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,7 +68,8 @@ fn main() -> ExitCode {
             ipc::running().iter().for_each(|p| println!("{p}"));
             Ok(())
         }
-        ["list", what @ ("commands" | "events" | "keys" | "problems"), app] => list(what, app),
+        ["list", what @ ("commands" | "events" | "keys" | "problems"), app] => list(what, app, false),
+        ["list", what @ ("commands" | "events" | "keys" | "problems"), app, "--json"] | ["list", what @ ("commands" | "events" | "keys" | "problems"), "--json", app] => list(what, app, true),
         ["config", "check"] => check(),
         ["apps"] => apps(),
         ["install", names @ ..] if !names.is_empty() => install(names, true),
@@ -98,7 +103,13 @@ fn arg(text: &str) -> Value {
 
 fn run(command: &str, rest: &[&str]) -> Result<(), String> {
     let run = Invocation { name: command.to_owned(), args: rest.iter().map(|a| arg(a)).collect() };
-    ipc::ask(prefix(command), &json!({ "run": run.name, "args": run.args })).map(|_| ())
+    match ipc::ask(prefix(command), &json!({ "run": run.name, "args": run.args }))? {
+        // Handed over: nothing more to say.
+        Value::Bool(true) | Value::Null => {}
+        Value::String(s) => println!("{s}"),
+        v => println!("{v}"),
+    }
+    Ok(())
 }
 
 fn get(app: &str, setting: &str, rest: &[&str]) -> Result<(), String> {
@@ -132,17 +143,36 @@ fn watch(app: &str, events: &[&str]) -> Result<(), String> {
     ipc::watch(prefix(app), &wants, |e| writeln!(out, "{e}").and_then(|()| out.flush()).is_ok())
 }
 
-fn list(what: &str, app: &str) -> Result<(), String> {
+fn list(what: &str, app: &str, as_json: bool) -> Result<(), String> {
     let p = prefix(app);
     let Value::Array(items) = ipc::ask(p, &json!({ "list": what }))? else { return Err(format!("{p} answered with something that is not a list")) };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
+        return Ok(());
+    }
     if items.is_empty() {
         println!("{}", if what == "problems" { "No mistakes.".to_owned() } else { format!("{p} has no {what}.") });
     }
     for i in &items {
         let s = |k: &str| i.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
         match what {
-            "commands" => println!("{:<34} {}", format!("{} {}", s("name"), s("args")).trim(), s("help")),
-            "events" => println!("{:<34} {}", if s("fields").is_empty() { s("name") } else { format!("{} {{{}}}", s("name"), s("fields")) }, s("help")),
+            "commands" => {
+                let typed = |p: &Value| format!("{}{}: {}", p["name"].as_str().unwrap_or(""), if p["optional"] == json!(true) { "?" } else { "" }, p["type"].as_str().unwrap_or("any"));
+                let sig = match i.get("params").and_then(Value::as_array) {
+                    Some(ps) => format!("({})", ps.iter().map(typed).collect::<Vec<_>>().join(", ")),
+                    None => s("args"),
+                };
+                let result = i.get("result").and_then(Value::as_str).map(|r| format!(" -> {r}")).unwrap_or_default();
+                let effect = i.get("effect").and_then(Value::as_str).unwrap_or("effect not said");
+                println!("{:<34} {}  [{effect}]\n{:<34} {}", s("name"), format!("{sig}{result}").trim(), "", s("help"));
+            }
+            "events" => {
+                let fields = i.get("params").and_then(Value::as_array).map(|ps| ps.iter().map(|p| match p["type"].as_str() {
+                    Some("any") | None => p["name"].as_str().unwrap_or("").to_owned(),
+                    Some(t) => format!("{}: {t}", p["name"].as_str().unwrap_or("")),
+                }).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| s("fields"));
+                println!("{:<34} {}", if fields.is_empty() { s("name") } else { format!("{} {{{fields}}}", s("name")) }, s("help"));
+            }
             "keys" => println!("{:<24} {}", if s("mode").is_empty() { s("keys") } else { format!("[{}] {}", s("mode"), s("keys")) }, s("run")),
             _ => println!("{}", i.as_str().unwrap_or_default()),
         }

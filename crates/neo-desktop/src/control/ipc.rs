@@ -11,17 +11,22 @@
 //! | Asked                                   | Answered                                          |
 //! | --------------------------------------- | ------------------------------------------------- |
 //! | `{"run": "code.open", "args": ["x"]}`   | `{"ok": true}` or `{"error": "why"}`              |
+//! | `{"run": "code.open", "args": {"path": "x"}}` | the same, arguments by name (typed commands) |
+//! | `{"run": "recorder.screenshot"}` (a query) | `{"ok": "/home/…/Shot.png"}`: its answer       |
 //! | `{"get": "editor.tabSize", "known": {}}`| `{"ok": 4}`, or `null` for a setting not set      |
-//! | `{"list": "commands"}`                  | `{"ok": [{"name", "args", "help"}, …]}`           |
-//! | `{"list": "events"}`                    | `{"ok": [{"name", "fields", "help"}, …]}`         |
+//! | `{"list": "commands"}`                  | `{"ok": [{"name", "args", "help", "params", "schema", "result", "result_schema", "effect"}, …]}` |
+//! | `{"list": "events"}`                    | `{"ok": [{"name", "fields", "help", "params", "schema"}, …]}` |
 //! | `{"list": "keys"}`                      | `{"ok": [{"keys", "mode", "run"}, …]}`            |
 //! | `{"list": "problems"}`                  | `{"ok": ["neo.toml: …", …]}`                      |
 //! | `{"hello": true}`                       | `{"ok": {"app", "prefix", "pid"}}`                |
 //! | `{"watch": ["saved"]}` (`[]` for all)   | `{"ok": true}`, then `{"event", "fields"}` a line as they happen |
 //!
 //! A command run this way is handed to the app as its message, as a key
-//! would be, and `ok` says it was handed over, not what came of it: what
-//! came of it is told by the app's events.
+//! would be. A typed command's arguments are checked first, and one that
+//! does not fit is refused with why. For most commands `ok` says it was
+//! handed over, not what came of it, which the app's events tell; a query
+//! ([`Commands::query`](super::Commands::query)) answers with its value
+//! once the app has it.
 
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
@@ -261,12 +266,27 @@ fn handle<M: Clone + Send + 'static>(shared: &Shared<M>, req: &serde_json::Map<S
             Ok(r) => r,
             Err(e) => return json!({ "error": e }),
         };
-        if let Some(Value::Array(args)) = req.get("args") {
-            run.args.extend(args.iter().cloned());
+        match req.get("args") {
+            Some(Value::Array(args)) => run.args.extend(args.iter().cloned()),
+            Some(Value::Object(named)) if run.args.is_empty() => match c.positional(&run.name, named) {
+                Ok(args) => run.args = args,
+                Err(e) => return json!({ "error": e }),
+            },
+            Some(Value::Object(_)) => return json!({ "error": "give a command's arguments in its name's list or by name, not both" }),
+            Some(Value::Null) | None => {}
+            Some(other) => run.args.push(other.clone()),
         }
-        return match c.resolve(&run).map(|m| (shared.send)(m)) {
-            Ok(true) => json!({ "ok": true }),
-            Ok(false) => json!({ "error": format!("{} is closing", c.prefix) }),
+        return match c.resolve_asking(&run) {
+            Ok((m, answer)) => {
+                if !(shared.send)(m) {
+                    return json!({ "error": format!("{} is closing", c.prefix) });
+                }
+                match answer.map(super::Answer::wait) {
+                    None => json!({ "ok": true }),
+                    Some(Ok(v)) => json!({ "ok": v }),
+                    Some(Err(e)) => json!({ "error": e }),
+                }
+            }
             Err(e) => json!({ "error": e }),
         };
     }
@@ -277,8 +297,8 @@ fn handle<M: Clone + Send + 'static>(shared: &Shared<M>, req: &serde_json::Map<S
         return json!({ "ok": shape.ok().flatten() });
     }
     match req.get("list").and_then(Value::as_str) {
-        Some("commands") => json!({ "ok": c.commands().map(|i| json!({ "name": i.name, "args": i.args, "help": i.help })).collect::<Vec<_>>() }),
-        Some("events") => json!({ "ok": c.events().iter().map(|e| json!({ "name": e.name, "fields": e.fields, "help": e.help })).collect::<Vec<_>>() }),
+        Some("commands") => json!({ "ok": c.commands().map(super::CommandInfo::to_json).collect::<Vec<_>>() }),
+        Some("events") => json!({ "ok": c.events().iter().map(super::EventInfo::to_json).collect::<Vec<_>>() }),
         Some("keys") => {
             let shape = shared.shape.lock();
             json!({ "ok": shape.map(|s| s.bindings.iter().map(|b| json!({ "keys": b.written, "mode": b.mode, "run": b.run.describe() })).collect::<Vec<_>>()).unwrap_or_default() })
@@ -299,6 +319,8 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     enum Msg {
         Open(String),
+        Go(String, i64),
+        Size(crate::control::Reply),
     }
 
     #[test]
@@ -308,7 +330,13 @@ mod tests {
         // SAFETY: the tests of this crate that read it do not run beside this one.
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
         let prefix = format!("ipctest{}", std::process::id());
-        let commands = Commands::new("neo-ipc-test", &prefix).with("open", "PATH", "Opens PATH.", |a| Ok(Msg::Open(a.text(0)?))).event("opened", "path", "Something was opened.");
+        let commands = Commands::new("neo-ipc-test", &prefix)
+            .with("open", "PATH", "Opens PATH.", |a| Ok(Msg::Open(a.text(0)?)))
+            .with("go", "path: path, line: integer", "Goes to a line.", |a| Ok(Msg::Go(a.text(0)?, a.number(1)? as i64)))
+            .effect(crate::control::Effect::Change)
+            .query("size", "", "{width: integer, height: integer}", "The window's size.", |_, r| Ok(Msg::Size(r)))
+            .effect(crate::control::Effect::Read)
+            .event("opened", "path: path", "Something was opened.");
         let mut control = Control::with_shape(commands, Default::default());
         let (to_app, from_net) = std::sync::mpsc::channel();
         let to_app = Mutex::new(to_app);
@@ -319,6 +347,30 @@ mod tests {
         assert!(ask(&prefix, &json!({ "run": format!("{prefix}.open") })).unwrap_err().contains("needs text"));
         let listed = ask(&prefix, &json!({ "list": "commands" })).unwrap();
         assert_eq!(listed[0]["name"], json!(format!("{prefix}.open")));
+        assert_eq!(listed[0]["params"], Value::Null, "described for people only");
+        assert_eq!(listed[1]["params"], json!([{ "name": "path", "type": "path", "optional": false }, { "name": "line", "type": "integer", "optional": false }]));
+        assert_eq!((listed[1]["effect"].clone(), listed[1]["schema"]["required"].clone()), (json!("change"), json!(["path", "line"])));
+        assert_eq!((listed[2]["result"].clone(), listed[2]["effect"].clone()), (json!("{width: integer, height: integer}"), json!("read")));
+        assert_eq!(ask(&prefix, &json!({ "list": "events" })).unwrap()[0]["params"][0]["type"], json!("path"));
+
+        // Typed arguments, in order or by name, and refused with why.
+        assert_eq!(ask(&prefix, &json!({ "run": format!("{prefix}.go"), "args": { "line": "7", "path": "b.rs" } })), Ok(json!(true)));
+        assert_eq!(from_net.recv().unwrap(), Msg::Go("b.rs".into(), 7));
+        assert!(ask(&prefix, &json!({ "run": format!("{prefix}.go"), "args": ["b.rs", "seven"] })).unwrap_err().contains("should be a whole number, not “seven”"));
+        assert!(ask(&prefix, &json!({ "run": format!("{prefix}.go"), "args": { "row": 1 } })).unwrap_err().contains("has no argument “row”"));
+        assert!(from_net.try_recv().is_err(), "nothing refused reached the app");
+
+        // A query answers with what the app gives.
+        let p = prefix.clone();
+        let asking = std::thread::spawn(move || ask(&p, &json!({ "run": format!("{p}.size") })));
+        let Msg::Size(reply) = from_net.recv().unwrap() else { panic!("not the query") };
+        reply.send(json!({ "width": 640, "height": 480 }));
+        assert_eq!(asking.join().unwrap(), Ok(json!({ "width": 640, "height": 480 })));
+        let p = prefix.clone();
+        let asking = std::thread::spawn(move || ask(&p, &json!({ "run": format!("{p}.size") })));
+        let Msg::Size(reply) = from_net.recv().unwrap() else { panic!("not the query") };
+        reply.fail("there is no window");
+        assert_eq!(asking.join().unwrap(), Err("there is no window".into()));
         assert_eq!(ask(&prefix, &json!({ "hello": true })).unwrap()["pid"], json!(std::process::id()));
         assert!(running().contains(&prefix));
 

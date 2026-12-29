@@ -30,6 +30,7 @@
 pub mod glob;
 pub mod ipc;
 pub mod keys;
+pub mod schema;
 pub mod shape;
 
 use std::cell::RefCell;
@@ -41,11 +42,13 @@ use neo::{KeyEvent, Proxy};
 use serde_json::{Map, Value, json};
 
 pub use keys::Chord;
+pub use schema::{Effect, Param, Type};
 pub use shape::{Binding, Hook, Invocation, Rule, Shape};
 
 use crate::DesktopMsg;
 
-/// What a command is, for `neo list commands` and the Settings panel.
+/// What a command is, for `neo list commands`, the Settings panel and Neo
+/// Flow's palette.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandInfo {
     /// Its full name: `code.open`.
@@ -53,6 +56,36 @@ pub struct CommandInfo {
     /// What it takes, as `neo` shows it: `PATH [LINE]`. Empty for nothing.
     pub args: String,
     pub help: String,
+    /// Its arguments with their types, or none for a command whose
+    /// arguments are only described for people (an older app's).
+    pub params: Option<Vec<Param>>,
+    /// What it answers with, for a command made by [`Commands::query`].
+    /// Other commands answer once they are handed to the app.
+    pub result: Option<Type>,
+    /// What running it does; none if the app has not said, which a flow
+    /// takes as [`Effect::Outward`].
+    pub effect: Option<Effect>,
+    /// How long `neo` waits for a query's answer.
+    pub timeout: Duration,
+}
+
+impl CommandInfo {
+    /// Its arguments and result as JSON, for the socket: `params`
+    /// (`[{name, type, optional}]`), `schema` (JSON Schema of the arguments
+    /// as an object, as MCP gives a tool's input), `result`,
+    /// `result_schema` and `effect`.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "args": self.args,
+            "help": self.help,
+            "params": self.params.as_ref().map(|ps| ps.iter().map(|p| json!({ "name": p.name, "type": p.ty.to_string(), "optional": p.optional })).collect::<Vec<_>>()),
+            "schema": self.params.as_ref().map(|ps| schema::object_schema(ps)),
+            "result": self.result.as_ref().map(Type::to_string),
+            "result_schema": self.result.as_ref().map(Type::json_schema),
+            "effect": self.effect.map(Effect::as_str),
+        })
+    }
 }
 
 /// What an event is and what it carries.
@@ -63,9 +96,108 @@ pub struct EventInfo {
     /// The fields it carries, by name: `path, language`.
     pub fields: String,
     pub help: String,
+    /// The fields with their types; `any` for a field given no type.
+    pub params: Vec<Param>,
 }
 
-type Handler<M> = Arc<dyn Fn(&Args) -> Result<M, String> + Send + Sync>;
+impl EventInfo {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "fields": self.fields,
+            "help": self.help,
+            "params": self.params.iter().map(|p| json!({ "name": p.name, "type": p.ty.to_string(), "optional": p.optional })).collect::<Vec<_>>(),
+            "schema": schema::object_schema(&self.params),
+        })
+    }
+}
+
+type Handler<M> = Arc<dyn Fn(&Args, Reply) -> Result<M, String> + Send + Sync>;
+
+/// How long `neo` waits for a query's answer, unless the command says.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// Where a query's answer goes: kept in the message the query makes, and
+/// given the answer when the app has it. Clones share one answer, and the
+/// first given is the one sent. A reply every copy of which is dropped
+/// unanswered tells whoever asked that no answer came.
+///
+/// Two replies are always equal, so that a message holding one compares
+/// by what else it holds.
+#[derive(Clone, Default)]
+pub struct Reply(Option<Arc<Mutex<Option<AnswerSender>>>>);
+
+type AnswerSender = std::sync::mpsc::Sender<Result<Value, String>>;
+
+impl Reply {
+    /// A reply nobody waits for: a query run by a key or a hook.
+    pub fn detached() -> Self {
+        Self(None)
+    }
+
+    fn pair() -> (Self, std::sync::mpsc::Receiver<Result<Value, String>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Self(Some(Arc::new(Mutex::new(Some(tx))))), rx)
+    }
+
+    /// Whether someone waits for the answer.
+    pub fn wanted(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.lock().is_ok_and(|s| s.is_some()))
+    }
+
+    /// Answers with `value`.
+    pub fn send(&self, value: impl Into<Value>) {
+        self.answer(Ok(value.into()));
+    }
+
+    /// Answers that the query could not be done, and why.
+    pub fn fail(&self, why: impl Into<String>) {
+        self.answer(Err(why.into()));
+    }
+
+    fn answer(&self, a: Result<Value, String>) {
+        if let Some(slot) = &self.0
+            && let Ok(mut slot) = slot.lock()
+            && let Some(tx) = slot.take()
+        {
+            let _ = tx.send(a);
+        }
+    }
+}
+
+impl PartialEq for Reply {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.wanted() { "Reply(waited for)" } else { "Reply" })
+    }
+}
+
+/// A query's answer to come: what [`Commands::resolve_asking`] gives with
+/// the message, for the socket to wait on.
+pub struct Answer {
+    pub(crate) rx: std::sync::mpsc::Receiver<Result<Value, String>>,
+    pub(crate) result: Type,
+    pub(crate) timeout: Duration,
+    pub(crate) name: String,
+}
+
+impl Answer {
+    /// Waits for the app's answer, taken as the command's result type.
+    pub fn wait(self) -> Result<Value, String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.rx.recv_timeout(self.timeout) {
+            Ok(Ok(v)) => self.result.coerce(&v).map_err(|e| format!("{} answered with something that is not its result: it should be {e}", self.name)),
+            Ok(Err(e)) => Err(e),
+            Err(RecvTimeoutError::Timeout) => Err(format!("{} did not answer within {} seconds", self.name, self.timeout.as_secs_f32())),
+            Err(RecvTimeoutError::Disconnected) => Err(format!("{} was run but gave no answer", self.name)),
+        }
+    }
+}
 
 /// What an app can be asked to do, by name, and what it says happened.
 pub struct Commands<M> {
@@ -92,17 +224,83 @@ impl<M> Commands<M> {
         self.with(name, "", help, move |_| Ok(make()))
     }
 
-    /// A command that takes arguments, `args` saying which for people.
-    pub fn with(mut self, name: &str, args: &str, help: &str, make: impl Fn(&Args) -> Result<M, String> + Send + Sync + 'static) -> Self {
-        let info = CommandInfo { name: self.full(name), args: args.to_owned(), help: help.to_owned() };
+    /// A command that takes arguments. `args` is their signature,
+    /// `path: path, line?: integer` (see [`schema`]): each argument is
+    /// checked and taken as its type before `make` reads it. Text with no
+    /// `:` in it, `PATH [LINE]`, only says which for people, and `make`
+    /// reads them as they come.
+    ///
+    /// # Panics
+    ///
+    /// If the signature has a mistake, naming it, so that the app's first
+    /// test or start shows it.
+    pub fn with(self, name: &str, args: &str, help: &str, make: impl Fn(&Args) -> Result<M, String> + Send + Sync + 'static) -> Self {
+        let params = self.signature(name, args);
+        self.push(name, args, help, params, None, Arc::new(move |a, _| make(a)))
+    }
+
+    /// A command that answers with a value of type `result`
+    /// (`path`, `{x: number, y: number}`, `list text`): `make` keeps the
+    /// [`Reply`] in its message, and the app answers through it once it has
+    /// the value. `neo run` waits [`ANSWER_WAIT`] for the answer, or what
+    /// [`Commands::timeout`] says.
+    ///
+    /// # Panics
+    ///
+    /// As [`with`](Self::with), for `args` or `result`.
+    pub fn query(self, name: &str, args: &str, result: &str, help: &str, make: impl Fn(&Args, Reply) -> Result<M, String> + Send + Sync + 'static) -> Self {
+        let params = Some(self.signature(name, args).unwrap_or_else(|| panic!("{}: a query's arguments need types (“path: path”), not “{args}”", self.full(name))));
+        let result = schema::parse_type(result).unwrap_or_else(|e| panic!("{}'s result: {e}", self.full(name)));
+        self.push(name, args, help, params, Some(result), Arc::new(make))
+    }
+
+    fn signature(&self, name: &str, args: &str) -> Option<Vec<Param>> {
+        if args.trim().is_empty() {
+            return Some(vec![]);
+        }
+        args.contains(':').then(|| schema::parse_params(args).unwrap_or_else(|e| panic!("{}'s arguments: {e}", self.full(name))))
+    }
+
+    fn push(mut self, name: &str, args: &str, help: &str, params: Option<Vec<Param>>, result: Option<Type>, make: Handler<M>) -> Self {
+        let usage = params.as_deref().map_or_else(|| args.to_owned(), schema::usage);
+        let info = CommandInfo { name: self.full(name), args: usage, help: help.to_owned(), params, result, effect: None, timeout: ANSWER_WAIT };
         self.list.retain(|(i, _)| i.name != info.name);
-        self.list.push((info, Arc::new(make)));
+        self.list.push((info, make));
         self
     }
 
-    /// An event the app emits, with the fields it carries.
+    fn last(&mut self, what: &str) -> &mut CommandInfo {
+        match self.list.last_mut() {
+            Some((info, _)) => info,
+            None => panic!("{}: {what} says what the command before it does, and there is none", self.prefix),
+        }
+    }
+
+    /// Says what the command just added does: only looks
+    /// ([`Effect::Read`]), changes something here ([`Effect::Change`]), or
+    /// reaches others or can't be undone ([`Effect::Outward`]).
+    pub fn effect(mut self, effect: Effect) -> Self {
+        self.last("effect").effect = Some(effect);
+        self
+    }
+
+    /// How long `neo` waits for the query just added to answer, for one
+    /// that waits on a person, as picking an area of the screen does.
+    pub fn timeout(mut self, wait: Duration) -> Self {
+        self.last("timeout").timeout = wait;
+        self
+    }
+
+    /// An event the app emits, with the fields it carries: `path,
+    /// language`, or with their types, `path: path, language: text`.
+    ///
+    /// # Panics
+    ///
+    /// If a field's type has a mistake, naming it.
     pub fn event(mut self, name: &str, fields: &str, help: &str) -> Self {
-        self.events.push(EventInfo { name: self.full(name), fields: fields.to_owned(), help: help.to_owned() });
+        let params = schema::parse_fields(fields).unwrap_or_else(|e| panic!("{}'s fields: {e}", self.full(name)));
+        let names = params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+        self.events.push(EventInfo { name: self.full(name), fields: names, help: help.to_owned(), params });
         self
     }
 
@@ -114,9 +312,13 @@ impl<M> Commands<M> {
         let check = wrap.clone();
         let restart = wrap.clone();
         self.add("settings", "Opens this app's settings.", move || wrap(DesktopMsg::OpenSettings))
+            .effect(Effect::Change)
             .add("settings.close", "Closes this app's settings.", move || close(DesktopMsg::CloseSettings))
+            .effect(Effect::Change)
             .add("updates.check", "Looks for an update now, as Check Now in its settings does.", move || check(DesktopMsg::CheckForUpdates))
+            .effect(Effect::Read)
             .add("updates.restart", RESTART_HELP, move || restart(DesktopMsg::RestartNow))
+            .effect(Effect::Change)
             .event("settings-changed", "", "The keys, rules or hooks in a settings file changed and were read again.")
     }
 
@@ -124,30 +326,101 @@ impl<M> Commands<M> {
     /// does not take [`Commands::desktop`]: `make` gives the message that
     /// restarts it, which calls [`crate::update::restart_when_free`].
     pub fn restart(self, make: impl Fn() -> M + Send + Sync + 'static) -> Self {
-        self.add("updates.restart", RESTART_HELP, make)
+        self.add("updates.restart", RESTART_HELP, make).effect(Effect::Change)
     }
 
     pub fn commands(&self) -> impl Iterator<Item = &CommandInfo> {
         self.list.iter().map(|(i, _)| i)
     }
 
+    /// The command with this full name.
+    pub fn info(&self, name: &str) -> Option<&CommandInfo> {
+        self.commands().find(|i| i.name == name)
+    }
+
     pub fn events(&self) -> &[EventInfo] {
         &self.events
     }
 
-    /// The message a command is, or why it cannot be run.
+    /// The message a command is, or why it cannot be run. A query's answer
+    /// goes nowhere: this is for keys and hooks.
     pub fn resolve(&self, run: &Invocation) -> Result<M, String> {
+        self.make(run, Reply::detached())
+    }
+
+    /// The message a command is, with its answer to wait for if it is a
+    /// query, or why it cannot be run.
+    pub fn resolve_asking(&self, run: &Invocation) -> Result<(M, Option<Answer>), String> {
+        let wants = self.info(&run.name).and_then(|i| Some((i.result.clone()?, i.timeout)));
+        match wants {
+            Some((result, timeout)) => {
+                let (reply, rx) = Reply::pair();
+                let m = self.make(run, reply)?;
+                Ok((m, Some(Answer { rx, result, timeout, name: run.name.clone() })))
+            }
+            None => self.make(run, Reply::detached()).map(|m| (m, None)),
+        }
+    }
+
+    /// Named arguments, `{"path": "a.rs", "line": 3}`, in the order the
+    /// command takes them, for a typed command.
+    pub fn positional(&self, name: &str, named: &Map<String, Value>) -> Result<Vec<Value>, String> {
+        let info = self.info(name).ok_or_else(|| self.unknown(name))?;
+        let Some(params) = &info.params else { return Err(format!("{name} does not say the names of its arguments, so give them in order")) };
+        if let Some(extra) = named.keys().find(|k| !params.iter().any(|p| &p.name == *k)) {
+            let names = params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
+            return Err(if names.is_empty() { format!("{name} takes no arguments, and was given “{extra}”") } else { format!("{name} has no argument “{extra}”; it takes {}", names.join(", ")) });
+        }
+        let mut out: Vec<Value> = params.iter().map(|p| named.get(&p.name).cloned().unwrap_or(Value::Null)).collect();
+        while out.last().is_some_and(Value::is_null) {
+            out.pop();
+        }
+        Ok(out)
+    }
+
+    fn unknown(&self, name: &str) -> String {
+        match name.split_once('.') {
+            Some((app, _)) if app != self.prefix => format!("{name} is another app's command; this is {}", self.prefix),
+            _ => format!("{} has no command {name}; `neo list commands {}` shows what it has", self.prefix, self.prefix),
+        }
+    }
+
+    fn make(&self, run: &Invocation, reply: Reply) -> Result<M, String> {
         if let Some(script) = run.name.strip_prefix("script:") {
             return Err(format!("“script:{script}” is a script, and Neo can't run scripts yet: they are to be written in Idyll, which can't be hosted by an app so far"));
         }
-        let Some((info, make)) = self.list.iter().find(|(i, _)| i.name == run.name) else {
-            return Err(match run.name.split_once('.') {
-                Some((app, _)) if app != self.prefix => format!("{} is another app's command; this is {}", run.name, self.prefix),
-                _ => format!("{} has no command {}; `neo list commands {}` shows what it has", self.prefix, run.name, self.prefix),
-            });
-        };
-        make(&Args { name: &info.name, usage: &info.args, values: &run.args })
+        let Some((info, make)) = self.list.iter().find(|(i, _)| i.name == run.name) else { return Err(self.unknown(&run.name)) };
+        match &info.params {
+            Some(params) => {
+                let values = check(info, params, &run.args)?;
+                make(&Args { name: &info.name, usage: &info.args, values: &values }, reply)
+            }
+            None => make(&Args { name: &info.name, usage: &info.args, values: &run.args }, reply),
+        }
     }
+}
+
+/// A typed command's arguments, each taken as its type, or why one is not.
+fn check(info: &CommandInfo, params: &[Param], args: &[Value]) -> Result<Vec<Value>, String> {
+    let usage = if info.args.is_empty() { info.name.clone() } else { format!("{} {}", info.name, info.args) };
+    if args.len() > params.len() {
+        return Err(match params.len() {
+            0 => format!("{} takes no arguments, and was given {}", info.name, args.len()),
+            n => format!("{} takes at most {n} argument{}, and was given {} ({usage})", info.name, if n == 1 { "" } else { "s" }, args.len()),
+        });
+    }
+    let mut out = Vec::with_capacity(params.len());
+    for (i, p) in params.iter().enumerate() {
+        match args.get(i).filter(|v| !v.is_null()) {
+            Some(v) => out.push(p.ty.coerce(v).map_err(|e| format!("{}'s argument {} ({}) should be {e} ({usage})", info.name, i + 1, p.name))?),
+            None if p.optional => out.push(Value::Null),
+            None => return Err(format!("{} needs {} as its argument {} ({}) ({usage})", info.name, p.ty.describe(), i + 1, p.name)),
+        }
+    }
+    while out.last().is_some_and(Value::is_null) {
+        out.pop();
+    }
+    Ok(out)
 }
 
 /// A command's arguments, read with what went wrong said for people.
@@ -490,6 +763,100 @@ mod tests {
         assert!(c.resolve(&Invocation::new("script:runTests")).unwrap_err().contains("can't run scripts yet"));
         assert_eq!(c.commands().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["test.save", "test.open", "test.picker", "test.settings", "test.settings.close", "test.updates.check", "test.updates.restart"]);
         assert_eq!(c.events().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["test.saved", "test.settings-changed"]);
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Typed {
+        Go(PathBuf, Option<i64>),
+        Scheme(String),
+        Size(Reply),
+    }
+
+    fn typed() -> Commands<Typed> {
+        Commands::new("neo-test", "test")
+            .with("go", "path: path, line?: integer", "Goes to PATH.", |a| Ok(Typed::Go(a.path(0)?, a.optional(1, Args::number)?.map(|n| n as i64))))
+            .effect(Effect::Change)
+            .with("scheme", "scheme: auto|light|dark", "Sets the scheme.", |a| Ok(Typed::Scheme(a.text(0)?)))
+            .query("size", "", "{width: integer, height: integer}", "The window's size.", |_, reply| Ok(Typed::Size(reply)))
+            .effect(Effect::Read)
+            .event("went", "path: path, line: integer, how", "Went somewhere.")
+    }
+
+    #[test]
+    fn typed_commands_check_their_arguments() {
+        let c = typed();
+        let go = |args: Vec<Value>| c.resolve(&Invocation { name: "test.go".into(), args });
+        assert_eq!(go(vec![json!("a.rs"), json!("12")]), Ok(Typed::Go("a.rs".into(), Some(12))));
+        assert_eq!(go(vec![json!("a.rs")]), Ok(Typed::Go("a.rs".into(), None)));
+        assert_eq!(go(vec![json!("a.rs"), Value::Null]), Ok(Typed::Go("a.rs".into(), None)));
+        assert_eq!(go(vec![]), Err("test.go needs a path as its argument 1 (path) (test.go PATH [LINE])".into()));
+        assert_eq!(go(vec![json!("a.rs"), json!("twelve")]), Err("test.go's argument 2 (line) should be a whole number, not “twelve” (test.go PATH [LINE])".into()));
+        assert_eq!(go(vec![json!("a"), json!(1), json!(2)]), Err("test.go takes at most 2 arguments, and was given 3 (test.go PATH [LINE])".into()));
+        assert_eq!(c.resolve(&Invocation { name: "test.scheme".into(), args: vec![json!("Dark")] }), Err("test.scheme's argument 1 (scheme) should be one of auto, light or dark, not “Dark” (test.scheme auto|light|dark)".into()));
+        assert_eq!(c.resolve(&Invocation { name: "test.size".into(), args: vec![json!(1)] }), Err("test.size takes no arguments, and was given 1".into()));
+        let info = c.info("test.go").unwrap();
+        assert_eq!((info.args.as_str(), info.effect, info.result.clone()), ("PATH [LINE]", Some(Effect::Change), None));
+        assert_eq!(c.info("test.scheme").unwrap().effect, None, "not said");
+        assert_eq!(c.info("test.size").unwrap().result.as_ref().map(Type::to_string), Some("{width: integer, height: integer}".into()));
+        assert_eq!(c.info("test.go").unwrap().to_json()["schema"]["required"], json!(["path"]));
+        assert_eq!(c.events()[0].fields, "path, line, how");
+        assert_eq!(c.events()[0].params[2].ty, Type::Any);
+    }
+
+    #[test]
+    fn named_arguments_are_put_in_order() {
+        let c = typed();
+        let named = |v: Value| c.positional("test.go", v.as_object().unwrap());
+        assert_eq!(named(json!({ "line": 3, "path": "a.rs" })), Ok(vec![json!("a.rs"), json!(3)]));
+        assert_eq!(named(json!({ "path": "a.rs" })), Ok(vec![json!("a.rs")]));
+        assert_eq!(named(json!({ "file": "a.rs" })), Err("test.go has no argument “file”; it takes path, line".into()));
+        assert!(commands().positional("test.open", &Map::new()).unwrap_err().contains("give them in order"));
+    }
+
+    #[test]
+    fn a_query_answers_through_its_reply() {
+        let c = typed();
+        let (m, answer) = c.resolve_asking(&Invocation::new("test.size")).unwrap();
+        let Typed::Size(reply) = m.clone() else { panic!("{m:?}") };
+        assert!(reply.wanted());
+        reply.send(json!({ "width": 800, "height": 600.0 }));
+        reply.send(json!({ "width": 1 }));
+        assert_eq!(answer.unwrap().wait(), Ok(json!({ "width": 800, "height": 600 })), "the first answer, as the result type");
+
+        let (m, answer) = c.resolve_asking(&Invocation::new("test.size")).unwrap();
+        drop(m);
+        assert_eq!(answer.unwrap().wait(), Err("test.size was run but gave no answer".into()));
+
+        let (m, answer) = c.resolve_asking(&Invocation::new("test.size")).unwrap();
+        let Typed::Size(reply) = m else { unreachable!() };
+        reply.send(json!("big"));
+        assert!(answer.unwrap().wait().unwrap_err().contains("not its result"));
+
+        let c = typed().timeout(Duration::from_millis(30));
+        let (_m, answer) = c.resolve_asking(&Invocation::new("test.size")).unwrap();
+        assert_eq!(answer.unwrap().wait(), Err("test.size did not answer within 0.03 seconds".into()));
+
+        let (m, answer) = c.resolve_asking(&Invocation { name: "test.scheme".into(), args: vec![json!("dark")] }).unwrap();
+        assert_eq!((m, answer.is_none()), (Typed::Scheme("dark".into()), true), "not a query: answered on being handed over");
+        assert!(!matches!(c.resolve(&Invocation::new("test.size")), Ok(Typed::Size(r)) if r.wanted()), "a key's query is waited for by nobody");
+    }
+
+    #[test]
+    fn the_desktop_commands_say_what_they_do() {
+        let c = commands();
+        let effect = |n: &str| c.info(n).and_then(|i| i.effect);
+        assert_eq!(effect("test.settings"), Some(Effect::Change));
+        assert_eq!(effect("test.updates.check"), Some(Effect::Read));
+        assert_eq!(effect("test.updates.restart"), Some(Effect::Change));
+        assert_eq!(c.info("test.save").unwrap().params, Some(vec![]), "a command that takes nothing is typed");
+        assert_eq!(c.info("test.open").unwrap().params, None, "described for people only");
+        assert_eq!(c.resolve(&Invocation { name: "test.save".into(), args: vec![json!(1)] }), Err("test.save takes no arguments, and was given 1".into()));
+    }
+
+    #[test]
+    #[should_panic(expected = "test.go's arguments: in “path: paht”: “paht” is not a type")]
+    fn a_mistake_in_a_signature_is_found_at_once() {
+        let _ = Commands::new("neo-test", "test").with("go", "path: paht", "", |_| Ok(()));
     }
 
     #[test]

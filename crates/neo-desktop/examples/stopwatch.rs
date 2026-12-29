@@ -17,7 +17,7 @@
 use neo::frp::{Behavior, Event};
 use neo::prelude::*;
 use neo::{Inputs, Key, KeyEvent, Outputs, Reactive, Size};
-use neo_desktop::control::Commands;
+use neo_desktop::control::{Commands, Effect, Reply};
 use neo_desktop::live::{Known, KnownExt, Live};
 use neo_desktop::reactive::Shared;
 use neo_desktop::{Desktop, DesktopMsg};
@@ -29,6 +29,8 @@ enum Msg {
     Toggle,
     Lap,
     Reset,
+    /// `stopwatch.time`, answered through its reply.
+    Time(Reply),
     /// The Settings entry and panel every Neo app has.
     Desktop(DesktopMsg),
 }
@@ -39,9 +41,15 @@ enum Msg {
 fn commands() -> Commands<Msg> {
     Commands::new("neo-stopwatch", "stopwatch")
         .add("toggle", "Starts the stopwatch, or stops it.", || Msg::Toggle)
+        .effect(Effect::Change)
         .add("lap", "Keeps the time so far as a lap.", || Msg::Lap)
+        .effect(Effect::Change)
         .add("reset", "Stops the stopwatch and forgets the time and the laps.", || Msg::Reset)
-        .event("lap", "number, seconds", "A lap was kept.")
+        .effect(Effect::Change)
+        // A query: `neo run stopwatch.time` prints its answer.
+        .query("time", "", "{seconds: number, running: bool, laps: list number}", "The time on the watch now, whether it runs, and its laps.", |_, reply| Ok(Msg::Time(reply)))
+        .effect(Effect::Read)
+        .event("lap", "number: integer, seconds: number", "A lap was kept.")
         .desktop(Msg::Desktop)
 }
 
@@ -80,7 +88,7 @@ impl Watch {
             },
             Msg::Lap if w.running() => w.laps.push(w.at(t)),
             Msg::Reset => w = Watch::default(),
-            Msg::Lap | Msg::Desktop(_) => {}
+            Msg::Lap | Msg::Time(_) | Msg::Desktop(_) => {}
         }
         w
     }
@@ -143,6 +151,12 @@ impl Reactive for Stopwatch {
         let laps = stamped.filter(|(m, _)| matches!(m, Msg::Lap)).gate(&watch.map(|w| w.running()));
         let laps = laps.snapshot(&watch, |(_, t), w| (w.laps.len() + 1, w.at(t)));
         shared.emit(&laps, "lap", |(number, seconds)| json!({ "number": number, "seconds": seconds }));
+
+        // 4b. A query answered: `stopwatch.time` asks what the watch says,
+        //     and is answered with the watch and the time as they stand.
+        let asked = io.ui.filter_map(|m| if let Msg::Time(r) = m { Some(r) } else { None });
+        let now = watch.zip(&elapsed, |w, e| (w, e));
+        shared.answer(&asked, &now, |(w, e)| json!({ "seconds": e, "running": w.running(), "laps": w.laps }));
 
         // 5. A setting, as a behavior. `decimals` is read from
         //    `apps/neo-stopwatch.toml` and read again when the file changes.
@@ -309,6 +323,20 @@ mod tests {
         assert!(said.iter().any(|e| e.contains("\"number\":1")), "{said:?}");
         h.app_mut().send(Msg::Reset);
         assert_eq!(h.app().handle().watch.sample(), Watch::default());
+    }
+
+    #[test]
+    fn a_query_is_answered_with_the_watch_as_it_stands() {
+        use neo_desktop::control::Invocation;
+        let mut h = harness(Desktop::load());
+        h.app_mut().send(Msg::Toggle);
+        let _ = h.frame(Duration::from_secs(2), 1.0);
+        h.app_mut().send(Msg::Lap);
+        let (m, answer) = h.app().handle().shared.control.with(|c| c.commands().resolve_asking(&Invocation::new("stopwatch.time"))).unwrap();
+        h.app_mut().send(m);
+        let got = answer.unwrap().wait().unwrap();
+        assert_eq!((got["running"].clone(), got["laps"].as_array().map(Vec::len)), (json!(true), Some(1)));
+        assert!((got["seconds"].as_f64().unwrap() - 2.0).abs() < 0.05, "{got}");
     }
 
     #[test]

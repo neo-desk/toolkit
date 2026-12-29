@@ -122,6 +122,19 @@ neo get code editor.wrap --path README.md   # a setting as it stands, after per-
 neo config check                     # read every settings file and say what is wrong in them
 ```
 
+Commands say what they take, what they give back and what they do, so that `neo`, Neo Flow's node editor and MCP clients can check and describe them. A signature with types in it is checked before the app sees the command, and an argument that does not fit is refused with why; `.effect` says whether a command only looks (`read`), changes something here (`change`) or reaches other people or can't be undone (`outward`); a query answers with a value:
+
+```rust
+Commands::new("neo-code", "code")
+    .with("open", "path: path, line?: integer", "Opens PATH, at LINE.", |a| Ok(Msg::Open(a.path(0)?, a.optional(1, Args::number)?)))
+    .effect(Effect::Change)
+    .query("selection", "", "{path: path, text: text}", "The open file and what is selected in it.", |_, reply| Ok(Msg::Selection(reply)))
+    .effect(Effect::Read)
+    .event("saved", "path: path, language: text", "A file was saved.")
+```
+
+The types are `unit`, `bool`, `number`, `integer`, `text`, `path`, `url`, `time`, `image`, `file`, `json` and `any`, with `list T`, records `{a: T, b?: T}` and words joined by `|` (`auto|light|dark`); see `neo_desktop::control::schema`. A query's message holds a `Reply`; a reactive app answers through `Shared::answer`, and `neo run` prints the answer. `neo list commands APP --json` gives each command's arguments as JSON Schema. Argument text without a `:` (`PATH [LINE]`) still works, read as it comes, for apps not yet typed.
+
 Scripts, which would call commands and wait for events in a language rather than a file, are to be written in Idyll; see `docs/design/plugins-and-config.md`.
 
 ## Updates
