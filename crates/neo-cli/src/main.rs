@@ -168,8 +168,8 @@ fn list(what: &str, app: &str, as_json: bool) -> Result<(), String> {
             }
             "events" => {
                 let fields = i.get("params").and_then(Value::as_array).map(|ps| ps.iter().map(|p| match p["type"].as_str() {
-                    Some("any") | None => p["name"].as_str().unwrap_or("").to_owned(),
-                    Some(t) => format!("{}: {t}", p["name"].as_str().unwrap_or("")),
+                    Some("any") | None => format!("{}{}", p["name"].as_str().unwrap_or(""), if p["optional"] == json!(true) { "?" } else { "" }),
+                    Some(t) => format!("{}{}: {t}", p["name"].as_str().unwrap_or(""), if p["optional"] == json!(true) { "?" } else { "" }),
                 }).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| s("fields"));
                 println!("{:<34} {}", if fields.is_empty() { s("name") } else { format!("{} {{{fields}}}", s("name")) }, s("help"));
             }

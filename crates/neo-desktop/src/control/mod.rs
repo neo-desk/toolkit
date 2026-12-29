@@ -792,7 +792,8 @@ mod tests {
         assert_eq!(go(vec![]), Err("test.go needs a path as its argument 1 (path) (test.go PATH [LINE])".into()));
         assert_eq!(go(vec![json!("a.rs"), json!("twelve")]), Err("test.go's argument 2 (line) should be a whole number, not “twelve” (test.go PATH [LINE])".into()));
         assert_eq!(go(vec![json!("a"), json!(1), json!(2)]), Err("test.go takes at most 2 arguments, and was given 3 (test.go PATH [LINE])".into()));
-        assert_eq!(c.resolve(&Invocation { name: "test.scheme".into(), args: vec![json!("Dark")] }), Err("test.scheme's argument 1 (scheme) should be one of auto, light or dark, not “Dark” (test.scheme auto|light|dark)".into()));
+        assert_eq!(c.resolve(&Invocation { name: "test.scheme".into(), args: vec![json!("Dark")] }), Ok(Typed::Scheme("dark".into())));
+        assert_eq!(c.resolve(&Invocation { name: "test.scheme".into(), args: vec![json!("dim")] }), Err("test.scheme's argument 1 (scheme) should be one of auto, light or dark, not “dim” (test.scheme auto|light|dark)".into()));
         assert_eq!(c.resolve(&Invocation { name: "test.size".into(), args: vec![json!(1)] }), Err("test.size takes no arguments, and was given 1".into()));
         let info = c.info("test.go").unwrap();
         assert_eq!((info.args.as_str(), info.effect, info.result.clone()), ("PATH [LINE]", Some(Effect::Change), None));

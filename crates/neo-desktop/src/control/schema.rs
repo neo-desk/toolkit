@@ -327,6 +327,8 @@ impl Type {
                 Ok(Value::Object(out))
             }
             (Self::OneOf(words), Value::String(s)) if words.iter().any(|w| w == s) => Ok(v.clone()),
+            // `Dark` is `dark`, given back as the word the command takes.
+            (Self::OneOf(words), Value::String(s)) if words.iter().any(|w| w.eq_ignore_ascii_case(s.trim())) => Ok(Value::String(words.iter().find(|w| w.eq_ignore_ascii_case(s.trim())).cloned().unwrap_or_default())),
             (Self::OneOf(words), Value::Number(_) | Value::Bool(_)) if words.contains(&v.to_string()) => Ok(Value::String(v.to_string())),
             _ => wrong(),
         }
@@ -472,7 +474,8 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let w = self.name()?;
-                if w == "list" {
+                // `list|compact|grid` is three words, not a list.
+                if w == "list" && self.peek() != Some('|') {
                     return Ok(Primary::Type(Type::List(Box::new(match self.primary()? {
                         Primary::Type(t) => t,
                         Primary::Word(w) => return self.fail(&format!("“{w}” is not a type")),
@@ -569,7 +572,10 @@ mod tests {
         assert!(ok("time", json!("2026-12-29T17:05:00Z")).is_ok());
         assert!(ok("time", json!("tomorrow")).is_err());
         assert_eq!(ok("auto|light|dark", json!("dark")), Ok(json!("dark")));
-        assert_eq!(ok("auto|light|dark", json!("Dark")), Err("one of auto, light or dark, not “Dark”".into()));
+        assert_eq!(ok("auto|light|dark", json!("Dark")), Ok(json!("dark")), "any case, given back as the command's word");
+        assert_eq!(ok("auto|light|dark", json!("dim")), Err("one of auto, light or dark, not “dim”".into()));
+        assert_eq!(parse_type("list|compact|grid"), Ok(Type::OneOf(vec!["list".into(), "compact".into(), "grid".into()])));
+        assert_eq!(parse_type("list (list|grid)").unwrap().to_string(), "list (list|grid)");
         assert_eq!(ok("list path", json!("a.txt")), Ok(json!(["a.txt"])));
         assert_eq!(ok("list integer", json!(["1", 2])), Ok(json!([1, 2])));
         assert!(ok("list integer", json!([1, "x"])).unwrap_err().contains("item 2"));
