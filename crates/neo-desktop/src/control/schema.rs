@@ -57,6 +57,18 @@ pub struct Param {
     pub name: String,
     pub ty: Type,
     pub optional: bool,
+    /// Whether it says who or what an outward command reaches (a
+    /// recipient, a path, a URL, an amount), so that a value anyone could
+    /// have written needs a person's yes to go in it. Every argument is
+    /// one unless its signature marks it with `~`, as the text of a
+    /// message: `to: text, ~body?: text`.
+    pub target: bool,
+}
+
+impl Param {
+    pub fn new(name: impl Into<String>, ty: Type, optional: bool) -> Self {
+        Self { name: name.into(), ty, optional, target: true }
+    }
 }
 
 /// What running a command does, for what a flow may do without asking.
@@ -130,7 +142,7 @@ pub fn parse_fields(text: &str) -> Result<Vec<Param>, String> {
             let name = p.name()?;
             let optional = p.eat('?');
             p.end()?;
-            out.push(Param { name, ty: Type::Any, optional });
+            out.push(Param::new(name, Type::Any, optional));
         }
     }
     Ok(out)
@@ -186,7 +198,7 @@ pub fn write_params(params: &[Param]) -> String {
 
 impl fmt::Display for Param {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{}: {}", self.name, if self.optional { "?" } else { "" }, self.ty)
+        write!(f, "{}{}{}: {}", if self.target { "" } else { "~" }, self.name, if self.optional { "?" } else { "" }, self.ty)
     }
 }
 
@@ -417,6 +429,8 @@ impl<'a> Parser<'a> {
                 (None, Some(want)) => return self.fail(&format!("expected “{want}”")),
                 _ => {}
             }
+            self.skip_space();
+            let plain = self.eat('~');
             let name = self.name()?;
             if out.iter().any(|p| p.name == name) {
                 return self.fail(&format!("“{name}” is named twice"));
@@ -424,7 +438,7 @@ impl<'a> Parser<'a> {
             let optional = self.eat('?');
             self.expect(':')?;
             let ty = self.ty()?;
-            out.push(Param { name, ty, optional });
+            out.push(Param { name, ty, optional, target: !plain });
             if !self.eat(',') {
                 return match (self.peek(), close) {
                     (None, None) => Ok(out),
@@ -511,13 +525,17 @@ mod tests {
     use super::*;
 
     fn p(name: &str, ty: Type, optional: bool) -> Param {
-        Param { name: name.into(), ty, optional }
+        Param::new(name, ty, optional)
     }
 
     #[test]
     fn signatures_are_read() {
         assert_eq!(parse_params(""), Ok(vec![]));
         assert_eq!(parse_params("path: path, line?: integer"), Ok(vec![p("path", Type::Path, false), p("line", Type::Integer, true)]));
+        // A message's text says nothing of where it goes.
+        let body = Param { target: false, ..p("body", Type::Text, true) };
+        assert_eq!(parse_params("to: text, ~body?: text"), Ok(vec![p("to", Type::Text, false), body.clone()]));
+        assert_eq!(write_params(&[body]), "~body?: text");
         assert_eq!(parse_params("scheme: auto|light|dark"), Ok(vec![p("scheme", Type::OneOf(vec!["auto".into(), "light".into(), "dark".into()]), false)]));
         assert_eq!(parse_params("paths: list path"), Ok(vec![p("paths", Type::List(Box::new(Type::Path)), false)]));
         assert_eq!(parse_params("area: {x: number, y?: number}"), Ok(vec![p("area", Type::Record(vec![p("x", Type::Number, false), p("y", Type::Number, true)]), false)]));

@@ -89,7 +89,7 @@ to = "note.size"
     .unwrap();
 
     let data = dir.path().join("data");
-    let (tx, handle) = engine::spawn(Config { flows: flows.clone(), data: data.clone(), apps: Arc::new(IpcApps { cache: data.join(".schemas") }), emit: Box::new(|_, _| {}) });
+    let (tx, handle) = engine::spawn(Config::new(flows.clone(), data.clone(), Arc::new(IpcApps { cache: data.join(".schemas") }), Box::new(|_, _| {})));
     // Checked against the app's own types: a wire of the wrong type is refused.
     let bad = flows.join("bad.flow.toml");
     std::fs::write(
@@ -101,6 +101,7 @@ to = "note.size"
     assert_eq!(checked["problems"], json!(["wire from s.path to m.size: m has no input size (it has trigger, path)"]));
 
     engine::ask(&tx, Request::Enable { name: "sizes".into(), params: Map::new() }).unwrap();
+    engine::ask(&tx, Request::Grant { name: "sizes".into(), keys: None, by: Some("a test".into()) }).unwrap();
     // Give the watch a moment to connect.
     std::thread::sleep(Duration::from_millis(300));
     app.emit("saved", json!({ "path": "/tmp/abc.png" }));

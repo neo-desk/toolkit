@@ -201,7 +201,8 @@ pub(crate) fn serve<M: Clone + Send + 'static>(shared: Arc<Shared<M>>) -> std::i
             for conn in listener.incoming().flatten() {
                 let Ok(w) = conn.try_clone() else { continue };
                 let shared = shared.clone();
-                let _ = std::thread::Builder::new().name("neo-socket-conn".into()).spawn(move || talk(&shared, Box::new(BufReader::new(conn)), Box::new(w)));
+                let peer = peer_pid(&conn);
+                let _ = std::thread::Builder::new().name("neo-socket-conn".into()).spawn(move || talk(&shared, Box::new(BufReader::new(conn)), Box::new(w), peer));
             }
         })?;
         Ok(())
@@ -213,17 +214,48 @@ pub(crate) fn serve<M: Clone + Send + 'static>(shared: Arc<Shared<M>>) -> std::i
         let listener = ListenerOptions::new().name(name).create_sync()?;
         std::thread::Builder::new().name(format!("neo-{prefix}-socket")).spawn(move || {
             for conn in listener.incoming().flatten() {
+                // The client's process, from the pipe (GetNamedPipeClientProcessId).
+                let peer = conn.peer_creds().ok().and_then(|c| c.pid());
                 let pipe = Pipe(Arc::new(conn));
                 let shared = shared.clone();
-                let _ = std::thread::Builder::new().name("neo-socket-conn".into()).spawn(move || talk(&shared, Box::new(BufReader::new(pipe.clone())), Box::new(pipe)));
+                let _ = std::thread::Builder::new().name("neo-socket-conn".into()).spawn(move || talk(&shared, Box::new(BufReader::new(pipe.clone())), Box::new(pipe), peer));
             }
         })?;
         Ok(())
     }
 }
 
+/// The process at the other end of a connection: SO_PEERCRED on Linux
+/// and Android, LOCAL_PEERPID on macOS; none elsewhere.
+#[cfg(unix)]
+fn peer_pid(conn: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let fd = conn.as_raw_fd();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: a ucred the size the call is told, for a socket we hold.
+        let got = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &raw mut len) };
+        (got == 0 && cred.pid > 0).then_some(cred.pid as u32)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: a pid_t the size the call is told, for a socket we hold.
+        let got = unsafe { libc::getsockopt(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &raw mut len) };
+        (got == 0 && pid > 0).then_some(pid as u32)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
 /// One connection: a request a line, and an answer to each.
-fn talk<M: Clone + Send + 'static>(shared: &Shared<M>, mut r: Reader, mut w: Writer) {
+fn talk<M: Clone + Send + 'static>(shared: &Shared<M>, mut r: Reader, mut w: Writer, peer: Option<u32>) {
     let mut line = String::new();
     loop {
         line.clear();
@@ -250,7 +282,7 @@ fn talk<M: Clone + Send + 'static>(shared: &Shared<M>, mut r: Reader, mut w: Wri
                 }
                 return;
             }
-            Ok(Value::Object(req)) => handle(shared, &req),
+            Ok(Value::Object(req)) => handle(shared, &req, peer),
             _ => json!({ "error": "each line should be one JSON object, such as {\"run\": \"code.save\"}" }),
         };
         if writeln!(w, "{reply}").and_then(|()| w.flush()).is_err() {
@@ -259,7 +291,7 @@ fn talk<M: Clone + Send + 'static>(shared: &Shared<M>, mut r: Reader, mut w: Wri
     }
 }
 
-fn handle<M: Clone + Send + 'static>(shared: &Shared<M>, req: &serde_json::Map<String, Value>) -> Value {
+fn handle<M: Clone + Send + 'static>(shared: &Shared<M>, req: &serde_json::Map<String, Value>, peer: Option<u32>) -> Value {
     let c = &shared.commands;
     if let Some(name) = req.get("run") {
         let mut run = match Invocation::from_value(name) {
@@ -276,7 +308,7 @@ fn handle<M: Clone + Send + 'static>(shared: &Shared<M>, req: &serde_json::Map<S
             Some(Value::Null) | None => {}
             Some(other) => run.args.push(other.clone()),
         }
-        return match c.resolve_asking(&run) {
+        return match c.resolve_asking_from(&run, peer) {
             Ok((m, answer)) => {
                 if !(shared.send)(m) {
                     return json!({ "error": format!("{} is closing", c.prefix) });
@@ -364,6 +396,8 @@ mod tests {
         let p = prefix.clone();
         let asking = std::thread::spawn(move || ask(&p, &json!({ "run": format!("{p}.size") })));
         let Msg::Size(reply) = from_net.recv().unwrap() else { panic!("not the query") };
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        assert_eq!(reply.peer(), Some(std::process::id()), "the reply knows which process asked");
         reply.send(json!({ "width": 640, "height": 480 }));
         assert_eq!(asking.join().unwrap(), Ok(json!({ "width": 640, "height": 480 })));
         let p = prefix.clone();

@@ -79,7 +79,7 @@ impl CommandInfo {
             "name": self.name,
             "args": self.args,
             "help": self.help,
-            "params": self.params.as_ref().map(|ps| ps.iter().map(|p| json!({ "name": p.name, "type": p.ty.to_string(), "optional": p.optional })).collect::<Vec<_>>()),
+            "params": self.params.as_ref().map(|ps| ps.iter().map(param_json).collect::<Vec<_>>()),
             "schema": self.params.as_ref().map(|ps| schema::object_schema(ps)),
             "result": self.result.as_ref().map(Type::to_string),
             "result_schema": self.result.as_ref().map(Type::json_schema),
@@ -106,7 +106,7 @@ impl EventInfo {
             "name": self.name,
             "fields": self.fields,
             "help": self.help,
-            "params": self.params.iter().map(|p| json!({ "name": p.name, "type": p.ty.to_string(), "optional": p.optional })).collect::<Vec<_>>(),
+            "params": self.params.iter().map(param_json).collect::<Vec<_>>(),
             "schema": schema::object_schema(&self.params),
         })
     }
@@ -125,19 +125,25 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// Two replies are always equal, so that a message holding one compares
 /// by what else it holds.
 #[derive(Clone, Default)]
-pub struct Reply(Option<Arc<Mutex<Option<AnswerSender>>>>);
+pub struct Reply(Option<Arc<Mutex<Option<AnswerSender>>>>, Option<u32>);
 
 type AnswerSender = std::sync::mpsc::Sender<Result<Value, String>>;
 
 impl Reply {
     /// A reply nobody waits for: a query run by a key or a hook.
     pub fn detached() -> Self {
-        Self(None)
+        Self(None, None)
     }
 
-    fn pair() -> (Self, std::sync::mpsc::Receiver<Result<Value, String>>) {
+    fn pair(peer: Option<u32>) -> (Self, std::sync::mpsc::Receiver<Result<Value, String>>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self(Some(Arc::new(Mutex::new(Some(tx))))), rx)
+        (Self(Some(Arc::new(Mutex::new(Some(tx)))), peer), rx)
+    }
+
+    /// The process that asked, as the system says (its id), when the query
+    /// came over the socket and the system could tell.
+    pub fn peer(&self) -> Option<u32> {
+        self.1
     }
 
     /// Whether someone waits for the answer.
@@ -351,10 +357,16 @@ impl<M> Commands<M> {
     /// The message a command is, with its answer to wait for if it is a
     /// query, or why it cannot be run.
     pub fn resolve_asking(&self, run: &Invocation) -> Result<(M, Option<Answer>), String> {
+        self.resolve_asking_from(run, None)
+    }
+
+    /// The same, for a query from the process `peer`, which its reply
+    /// carries.
+    pub fn resolve_asking_from(&self, run: &Invocation, peer: Option<u32>) -> Result<(M, Option<Answer>), String> {
         let wants = self.info(&run.name).and_then(|i| Some((i.result.clone()?, i.timeout)));
         match wants {
             Some((result, timeout)) => {
-                let (reply, rx) = Reply::pair();
+                let (reply, rx) = Reply::pair(peer);
                 let m = self.make(run, reply)?;
                 Ok((m, Some(Answer { rx, result, timeout, name: run.name.clone() })))
             }
@@ -902,4 +914,14 @@ mod tests {
         assert_eq!(seen, [r#"{"event":"test.saved","fields":{"path":"/p/lib.rs"}}"#, r#"{"event":"test.saved","fields":{"path":"/p/README.md"}}"#]);
         assert_eq!(messages.try_iter().collect::<Vec<_>>(), [Msg::Picker], "the hook ran for the Rust file only");
     }
+}
+
+/// A parameter as `list commands` gives it; `target: false` only for one
+/// marked `~`, so that older readers see what they always did.
+fn param_json(p: &schema::Param) -> Value {
+    let mut v = json!({ "name": p.name, "type": p.ty.to_string(), "optional": p.optional });
+    if !p.target {
+        v["target"] = json!(false);
+    }
+    v
 }

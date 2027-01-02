@@ -16,6 +16,34 @@ serde_json = "1.0.151"
 toml_edit = "0.22"
 rusqlite = { version = "0.37", features = ["bundled"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Keys and tokens a flow names, kept in the system's keychain: the macOS
+# keychain, Windows' credential store, the Secret Service on Linux (through
+# zbus, so no C library is needed).
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+
+# The Anthropic API, for agents whose backend is anthropic: Anthropic's own
+# client (async), on a small runtime of the agent's thread.
+anthropic = { version = "0.5", features = ["schemars"] }
+tokio = { version = "1", features = ["rt"] }
+# Reading URLs as a browser does (WHATWG), for host grants.
+url = "2"
+# Random tokens and keys, from the system.
+getrandom = "0.3"
+
+# A program left running by a runtime that stopped: its command line on
+# macOS and Windows (Linux reads /proc).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+# Who is at the other end of the socket: a process's group, and keeping
+# what the runtime starts as its own (Linux).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Typing a secret without it showing, in Windows' console.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
+anthropic = { version = "0.5", features = ["schemars", "test-util"] }
 tempfile = "3"

@@ -18,6 +18,10 @@ pub enum Group {
     Logic,
     Programs,
     Timers,
+    /// Models in a loop, and the memory they keep.
+    Agents,
+    /// What asks a person.
+    Approvals,
 }
 
 impl Group {
@@ -28,6 +32,8 @@ impl Group {
             Group::Logic => "Logic",
             Group::Programs => "Programs",
             Group::Timers => "Timers",
+            Group::Agents => "Agents",
+            Group::Approvals => "Approvals",
         }
     }
 }
@@ -86,7 +92,7 @@ impl KindInfo {
 
     pub fn to_json(&self) -> Value {
         let ports = self.ports("x", &self.defaults(), &graph::NoCatalog);
-        let port = |p: &graph::Port| json!({ "name": p.name, "type": p.ty.describe(), "kind": if p.flow == graph::Flow::Event { "event" } else { "behavior" } });
+        let port = |p: &graph::Port| json!({ "name": p.name, "type": p.ty.describe(), "kind": p.flow.name() });
         json!({
             "kind": self.word,
             "title": self.title,
@@ -124,6 +130,24 @@ pub fn kinds() -> Vec<KindInfo> {
         s("output", "lines|json", "How to read what it prints: lines, or JSON on the json port."),
     ];
     program.extend(task_settings());
+    command.push(s("ask", "each time", "Ask you before each run, showing exactly what it will do."));
+    command.push(s("targets", "list text", "More of its arguments that say who or what it reaches, so that one from somewhere untrusted always asks you."));
+    let agent = vec![
+        SettingInfo { default: Some(json!("claude-code")), ..needed("backend", "claude-code|anthropic", "What runs the model: Claude Code on this computer, or the Anthropic API with a key kept in the keychain.", json!("claude-code")) },
+        s("model", "text", "The model: an alias such as sonnet for Claude Code, or a model's name such as claude-opus-5-6 for the API."),
+        s("system", "text", "What the agent is for, and how it should work: its system prompt."),
+        s("prompt", "text", "What it is asked, with the inputs put in: \"Sum up this page: {prompt}\". Without it, the prompt input is asked as it is."),
+        s("turns", "integer", "The most turns it may take in one run."),
+        s("secret", "text", "For the API: the keychain item with its key (anthropic)."),
+        s("on-restart", "retry|fail", "Left half done by a runtime that stopped: run it again (tools it already used are not used again), or fail."),
+    ];
+    let approval = vec![
+        SettingInfo { default: Some(json!("Go on?")), ..needed("question", "text", "What you are asked, with the value's fields put in: \"Send this to {to}?\"", json!("Go on?")) },
+        SettingInfo { default: Some(json!(["allow", "deny"])), ..s("answers", "list text", "The answers, one output each.") },
+        SettingInfo { default: Some(json!(["allow"])), ..s("yes", "list text", "The answers that mean yes: only their outputs let an outward command after them run without asking again.") },
+        s("fields", "json", "What else you can fill in when you answer, as a table of name = type: { note = \"text?\" }."),
+        SettingInfo { default: Some(json!(3600)), ..s("timeout", "number", "Seconds to wait for an answer before going down timeout.") },
+    ];
     vec![
         KindInfo { word: "event", kind: Kind::Event, title: "App event", group: Group::Apps, help: "Something that happened in an app, as a source: each time starts a run.", settings: vec![needed("event", "text", "The app's event, as app.name: recorder.screenshot-saved.", json!(""))], one_of: &[] },
         KindInfo { word: "command", kind: Kind::Command, title: "App command", group: Group::Apps, help: "Runs an app's command once its inputs have come.", settings: command, one_of: &[] },
@@ -140,6 +164,9 @@ pub fn kinds() -> Vec<KindInfo> {
         KindInfo { word: "delay", kind: Kind::Delay, title: "Delay", group: Group::Logic, help: "Lets each thing through so many seconds later.", settings: vec![needed("seconds", "number", "How long.", json!(1))], one_of: &[] },
         KindInfo { word: "debounce", kind: Kind::Debounce, title: "Debounce", group: Group::Logic, help: "Lets through the last of a burst, once it has been quiet so many seconds.", settings: vec![needed("seconds", "number", "How quiet.", json!(1))], one_of: &[] },
         KindInfo { word: "program", kind: Kind::Program, title: "Program", group: Group::Programs, help: "Runs a program with what came in, and gives what it printed.", settings: program, one_of: &[] },
+        KindInfo { word: "agent", kind: Kind::Agent, title: "Agent", group: Group::Agents, help: "A model working in a loop. It can use only the commands and programs wired into its tools, inside what the flow was granted; anything that sends or deletes waits for you.", settings: agent, one_of: &[] },
+        KindInfo { word: "memory", kind: Kind::Memory, title: "Memory", group: Group::Agents, help: "Named blocks of text kept between runs, which the agents it is wired to can read and change.", settings: vec![SettingInfo { default: Some(json!({ "notes": "" })), ..s("blocks", "json", "The blocks and what each starts as: { notes = \"\" }.") }], one_of: &[] },
+        KindInfo { word: "approval", kind: Kind::Approval, title: "Approval", group: Group::Approvals, help: "Asks you, in Neo Flow and as a notification, and goes on down the output of your answer, or timeout.", settings: approval, one_of: &[] },
     ]
 }
 
@@ -167,6 +194,11 @@ mod tests {
         assert_eq!(snap.ins[1].flow, graph::Flow::Behavior);
         assert_eq!(kind("program").unwrap().setting("concurrency").unwrap().ty, "queue|drop|latest");
         assert_eq!(kind("fold").unwrap().to_json()["outs"][0], json!({ "name": "value", "type": "a whole number", "kind": "behavior" }));
+        let agent = kind("agent").unwrap().to_json();
+        assert_eq!((agent["group"].clone(), agent["ins"][3].clone()), (json!("Agents"), json!({ "name": "tools", "type": "any value", "kind": "slot" })));
+        assert_eq!(kind("approval").unwrap().to_json()["group"], json!("Approvals"));
+        assert_eq!(kind("memory").unwrap().to_json()["outs"][0]["kind"], json!("slot"));
+        assert_eq!(kind("command").unwrap().to_json()["outs"][2]["name"], json!("tool"));
     }
 
     #[test]

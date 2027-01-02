@@ -50,8 +50,9 @@ pub fn pure(node: &Node, inputs: &Inputs, state: Option<&V>) -> (Outputs, Option
             } else if let Some(t) = node.text("template") {
                 i.derive(Value::String(fill(t, &i.data)))
             } else {
-                // A constant: what the template's writer typed.
-                V::trusted(node.settings.get("value").cloned().unwrap_or(Value::Null))
+                // A constant: what the template's writer typed, given in
+                // this firing (with its yes, if it had one).
+                V { yes: i.yes.clone(), ..V::trusted(node.settings.get("value").cloned().unwrap_or(Value::Null)) }
             };
             (one("out", out), None)
         }
@@ -76,8 +77,9 @@ pub fn pure(node: &Node, inputs: &Inputs, state: Option<&V>) -> (Outputs, Option
             let before = state.cloned().unwrap_or_else(init);
             let item = node.text("field").and_then(|f| pick(&i.data, f)).cloned().unwrap_or_else(|| i.data.clone());
             let after = match op {
-                "count" => before.derive(json!(before.data.as_i64().unwrap_or(0) + 1)),
-                "sum" => V { data: json!(before.data.as_f64().unwrap_or(0.0) + item.as_f64().unwrap_or(0.0)), trust: trust_of([&before, &i]) },
+                // How many came says something of what came.
+                "count" => V::with_trust(json!(before.data.as_i64().unwrap_or(0) + 1), trust_of([&before, &i])),
+                "sum" => V::with_trust(json!(before.data.as_f64().unwrap_or(0.0) + item.as_f64().unwrap_or(0.0)), trust_of([&before, &i])),
                 "collect" => {
                     let mut items = before.data.as_array().cloned().unwrap_or_default();
                     items.push(item);
@@ -86,20 +88,22 @@ pub fn pure(node: &Node, inputs: &Inputs, state: Option<&V>) -> (Outputs, Option
                         let cut = items.len().saturating_sub(keep);
                         items.drain(..cut);
                     }
-                    V { data: Value::Array(items), trust: trust_of([&before, &i]) }
+                    V::with_trust(Value::Array(items), trust_of([&before, &i]))
                 }
                 _ => i.derive(item),
             };
+            // What a behavior keeps carries no yes: one yes covers one firing.
+            let after = after.kept();
             (Outputs::from([("value".to_owned(), after.clone()), ("changed".to_owned(), after.clone())]), Some(after))
         }
         Kind::Hold => {
-            let i = input();
+            let i = input().kept();
             (one("value", i.clone()), Some(i))
         }
         Kind::Snapshot => {
             let i = input();
             let of = inputs.get("of").cloned().unwrap_or_else(|| V::trusted(node.settings.get("init").cloned().unwrap_or(Value::Null)));
-            let out = if node.settings.get("both").and_then(Value::as_bool) == Some(true) { V { data: json!({ "event": i.data, "value": of.data }), trust: trust_of([&i, &of]) } } else { of };
+            let out = if node.settings.get("both").and_then(Value::as_bool) == Some(true) { V::with_trust(json!({ "event": i.data, "value": of.data }), trust_of([&i, &of])) } else { of.kept() };
             (one("out", out), None)
         }
         Kind::Gate => {
@@ -226,7 +230,7 @@ pub const PROGRAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// other inputs and `env` as `FLOW_…` variables, `stdin` to its input.
 /// It gets a process group of its own, so that it and whatever it starts
 /// are stopped together at its time limit or when `cancel` is set.
-pub fn run_program(node: &Node, inputs: &Inputs, cancel: &Arc<AtomicBool>, started: &mut dyn FnMut(Started)) -> Outputs {
+pub fn run_program(node: &Node, inputs: &Inputs, secret_env: &[(String, String)], cancel: &Arc<AtomicBool>, started: &mut dyn FnMut(Started)) -> Outputs {
     let from = format!("program {}", node.id);
     let fail = |why: String| one("error", V::untrusted(json!(why), from.clone()));
     let mut argv: Vec<String> = node.settings.get("argv").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
@@ -253,6 +257,10 @@ pub fn run_program(node: &Node, inputs: &Inputs, cancel: &Arc<AtomicBool>, start
             cmd.env(env_name(k), env_value(&v.data));
         }
     }
+    // A secret its node names: in its environment, and nowhere it is logged.
+    for (k, v) in secret_env {
+        cmd.env(k, v);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -262,6 +270,7 @@ pub fn run_program(node: &Node, inputs: &Inputs, cancel: &Arc<AtomicBool>, start
         Ok(c) => c,
         Err(e) => return fail(format!("could not start {program}: {e}")),
     };
+    crate::peer::started(child.id());
     started(Started { pid: child.id(), argv: argv.clone() });
     let stdin_text = inputs.get("stdin").map(|v| env_value(&v.data)).unwrap_or_default();
     if let Some(mut si) = child.stdin.take() {
@@ -332,33 +341,69 @@ pub fn run_program(node: &Node, inputs: &Inputs, cancel: &Arc<AtomicBool>, start
 
 /// Stops a program and everything it started.
 fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
-    }
+    kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Kills a process and the ones it started: its process group on Linux
+/// and macOS (programs are started in a group of their own), its tree on
+/// Windows. Says whether that worked.
+fn kill_tree(pid: u32) -> bool {
+    let quiet = |mut c: std::process::Command| {
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.status().is_ok_and(|s| s.success())
+    };
+    #[cfg(unix)]
+    {
+        let mut c = std::process::Command::new("kill");
+        c.args(["-KILL", "--", &format!("-{pid}")]);
+        quiet(c)
+    }
+    #[cfg(windows)]
+    {
+        let mut c = neo_desktop::command("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        quiet(c)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, quiet);
+        false
+    }
 }
 
 /// Stops a program a runtime that stopped left running, if the process
 /// with that number is still the one it started (its command line is the
 /// same). Says whether it did.
 pub fn stop_orphan(pid: i64, argv: &Value) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-        let want: Vec<String> = argv.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        let got: Vec<String> = cmdline.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
-        if want.is_empty() || got != want {
-            return false;
-        }
-        std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status().is_ok_and(|s| s.success())
+    let want: Vec<String> = argv.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    let Ok(pid) = u32::try_from(pid) else { return false };
+    match command_line(pid) {
+        Some(got) if !want.is_empty() && got == want => kill_tree(pid),
+        _ => false,
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (pid, argv);
-        false
+}
+
+/// The command line the process with this number was started with.
+#[cfg(target_os = "linux")]
+fn command_line(pid: u32) -> Option<Vec<String>> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(cmdline.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+}
+
+/// The command line the process with this number was started with.
+#[cfg(not(target_os = "linux"))]
+fn command_line(pid: u32) -> Option<Vec<String>> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new().ok()?;
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+    let cmd = system.process(pid)?.cmd();
+    if cmd.is_empty() {
+        return None;
     }
+    Some(cmd.iter().map(|p| p.to_string_lossy().into_owned()).collect())
 }
 
 #[cfg(test)]
@@ -410,6 +455,15 @@ mod tests {
         assert_eq!(s.unwrap(), V::untrusted(json!([2, "x"]), "mail"));
         let (out, s) = pure(&node(Kind::Hold, json!({})), &ins(&[("in", one.clone())]), None);
         assert_eq!((out["value"].clone(), s), (one.clone(), Some(one)));
+        // A count of what anyone could have sent is theirs too.
+        let (out, _) = pure(&node(Kind::Fold, json!({})), &ins(&[("in", V::untrusted(json!(1), "mail"))]), None);
+        assert_eq!(out["value"].trust, crate::value::Trust::Untrusted("mail".into()));
+        // A yes is not kept by a behavior.
+        let approved = V { yes: Some(crate::value::Yes { approval: "f/1/ok/0".into(), run: 1 }), ..V::trusted(json!("x")) };
+        let (out, s) = pure(&node(Kind::Hold, json!({})), &ins(&[("in", approved.clone())]), None);
+        assert!(out["value"].yes.is_none() && s.unwrap().yes.is_none());
+        let (out, _) = pure(&node(Kind::Map, json!({ "value": 3 })), &ins(&[("in", approved.clone())]), None);
+        assert_eq!(out["out"].yes, approved.yes, "a constant given by the firing a yes started keeps it");
     }
 
     #[test]
@@ -438,7 +492,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut pid = 0;
         let n = node(Kind::Program, json!({ "argv": ["sh", "-c", "echo \"$FLOW_NAME $FLOW_GREETING\"; cat; echo oops >&2; exit 3"], "env": { "greeting": "hi" } }));
-        let out = run_program(&n, &ins(&[("name", V::trusted(json!("Ada"))), ("stdin", V::trusted(json!("in")))]), &cancel, &mut |s| pid = s.pid);
+        let out = run_program(&n, &ins(&[("name", V::trusted(json!("Ada"))), ("stdin", V::trusted(json!("in")))]), &[], &cancel, &mut |s| pid = s.pid);
         assert!(pid > 0);
         assert_eq!(out["stdout"].data, json!("Ada hi\nin"));
         assert_eq!(out["exit"].data, json!(3));
@@ -447,13 +501,13 @@ mod tests {
 
         let n = node(Kind::Program, json!({ "argv": ["sh", "-c", "sleep 30 & sleep 30"], "timeout": 0.3 }));
         let began = Instant::now();
-        let out = run_program(&n, &Inputs::new(), &cancel, &mut |_| {});
+        let out = run_program(&n, &Inputs::new(), &[], &cancel, &mut |_| {});
         assert!(began.elapsed() < Duration::from_secs(5));
         assert!(out["error"].data.as_str().unwrap().contains("longer than 0.3 seconds"), "{out:?}");
 
         let n = node(Kind::Program, json!({ "argv": ["printf", "{\"a\": 1}"], "output": "json" }));
-        assert_eq!(run_program(&n, &Inputs::new(), &cancel, &mut |_| {})["json"].data, json!({ "a": 1 }));
+        assert_eq!(run_program(&n, &Inputs::new(), &[], &cancel, &mut |_| {})["json"].data, json!({ "a": 1 }));
         let n = node(Kind::Program, json!({ "argv": ["echo"] }));
-        assert_eq!(run_program(&n, &ins(&[("args", V::trusted(json!(["a", 2])))]), &cancel, &mut |_| {})["stdout"].data, json!("a 2"));
+        assert_eq!(run_program(&n, &ins(&[("args", V::trusted(json!(["a", 2])))]), &[], &cancel, &mut |_| {})["stdout"].data, json!("a 2"));
     }
 }
