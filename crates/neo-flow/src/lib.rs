@@ -4,10 +4,13 @@
 //! doc; this is its phase 1.
 
 pub mod apps;
+pub mod daemon;
+pub mod draft;
 pub mod engine;
 pub mod graph;
 pub mod log;
 pub mod nodes;
+pub mod palette;
 pub mod value;
 
 use std::path::PathBuf;

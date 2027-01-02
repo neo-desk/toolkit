@@ -187,7 +187,7 @@ impl std::fmt::Display for PortRef {
 }
 
 impl PortRef {
-    fn parse(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> Result<Self, String> {
         match s.split_once('.') {
             Some((node, port)) if !node.is_empty() && !port.is_empty() => Ok(Self { node: node.to_owned(), port: port.to_owned() }),
             _ => Err(format!("“{s}” should name a node's port, as node.port")),
