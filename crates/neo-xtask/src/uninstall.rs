@@ -316,7 +316,7 @@ pub fn stop(listing: &Listing) {
     // on running the flows.
     for bin in std::iter::once(listing.app.bin).chain(listing.helpers.iter().copied()) {
         if cfg!(windows) {
-            let _ = Command::new("taskkill").args(["/IM", &format!("{bin}.exe")]).output();
+            let _ = neo_desktop::command("taskkill").args(["/IM", &format!("{bin}.exe")]).output();
         } else {
             // SIGTERM: the app is asked to end, as when the computer shuts down.
             let _ = Command::new("pkill").args(["-x", bin]).output();
@@ -509,5 +509,28 @@ mod tests {
         remove(&found, false, at.system).unwrap();
         assert!(traces(term, &at).is_empty() && at.programs.join("neo-files.exe").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod console_tests {
+    /// A Neo app on Windows has no console, so every console program it
+    /// starts with a plain `Command` opens a terminal window of its own:
+    /// one for each download while NeoToolbox updates. What it starts
+    /// while installing, updating or removing goes through
+    /// `neo_desktop::command`, which opens none.
+    #[test]
+    fn what_installing_and_updating_start_opens_no_terminal_window() {
+        let sources = [
+            ("neo-desktop/src/update.rs", include_str!("../../neo-desktop/src/update.rs")),
+            ("neo-xtask/src/uninstall.rs", include_str!("uninstall.rs")),
+            ("neo-xtask/src/platform.rs", include_str!("platform.rs")),
+        ];
+        for (file, text) in sources {
+            for program in ["crate::fs::tool(\"curl\")", "\"taskkill\"", "\"powershell\"", "program)"] {
+                let plain = format!("Command::new({program}");
+                assert!(!text.contains(&plain), "{file} starts {program} with a plain Command, which opens a terminal window on Windows");
+            }
+        }
     }
 }
