@@ -48,9 +48,9 @@ Usage:
   neo flow stop NAME | stop-all    Stop a flow's runs, or every run
   neo flow check FILE              Read a flow's template and say what is wrong in it
   neo flow needs NAME              What a flow needs, in plain words, and what it was granted
-  neo flow grant NAME [KEY..]      Grant a flow what it needs (all of it, or only these)
+  neo flow grant NAME [KEY..]      Grant a flow what it needs (from NeoShell or the editor only)
   neo flow approvals               Every question waiting for you
-  neo flow answer ID ANSWER        Answer one (allow, deny, or the answers it offers)
+  neo flow answer ID ANSWER        Answer one (from NeoShell or the editor only)
   neo config path                  Where the settings files are
   neo apps                         Every Neo app: the version installed, and the newest on the
                                    channel it follows

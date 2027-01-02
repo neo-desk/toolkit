@@ -270,6 +270,7 @@ pub fn run_program(node: &Node, inputs: &Inputs, secret_env: &[(String, String)]
         Ok(c) => c,
         Err(e) => return fail(format!("could not start {program}: {e}")),
     };
+    crate::peer::started(child.id());
     started(Started { pid: child.id(), argv: argv.clone() });
     let stdin_text = inputs.get("stdin").map(|v| env_value(&v.data)).unwrap_or_default();
     if let Some(mut si) = child.stdin.take() {
@@ -396,7 +397,7 @@ fn command_line(pid: u32) -> Option<Vec<String>> {
 fn command_line(pid: u32) -> Option<Vec<String>> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let pid = Pid::from_u32(pid);
-    let mut system = System::new();
+    let mut system = System::new().ok()?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
     let cmd = system.process(pid)?.cmd();
     if cmd.is_empty() {

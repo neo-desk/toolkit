@@ -35,6 +35,11 @@ getrandom = "0.3"
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
+# Who is at the other end of the socket: a process's group, and keeping
+# what the runtime starts as its own (Linux).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Typing a secret without it showing, in Windows' console.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

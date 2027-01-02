@@ -125,19 +125,25 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// Two replies are always equal, so that a message holding one compares
 /// by what else it holds.
 #[derive(Clone, Default)]
-pub struct Reply(Option<Arc<Mutex<Option<AnswerSender>>>>);
+pub struct Reply(Option<Arc<Mutex<Option<AnswerSender>>>>, Option<u32>);
 
 type AnswerSender = std::sync::mpsc::Sender<Result<Value, String>>;
 
 impl Reply {
     /// A reply nobody waits for: a query run by a key or a hook.
     pub fn detached() -> Self {
-        Self(None)
+        Self(None, None)
     }
 
-    fn pair() -> (Self, std::sync::mpsc::Receiver<Result<Value, String>>) {
+    fn pair(peer: Option<u32>) -> (Self, std::sync::mpsc::Receiver<Result<Value, String>>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self(Some(Arc::new(Mutex::new(Some(tx))))), rx)
+        (Self(Some(Arc::new(Mutex::new(Some(tx)))), peer), rx)
+    }
+
+    /// The process that asked, as the system says (its id), when the query
+    /// came over the socket and the system could tell.
+    pub fn peer(&self) -> Option<u32> {
+        self.1
     }
 
     /// Whether someone waits for the answer.
@@ -351,10 +357,16 @@ impl<M> Commands<M> {
     /// The message a command is, with its answer to wait for if it is a
     /// query, or why it cannot be run.
     pub fn resolve_asking(&self, run: &Invocation) -> Result<(M, Option<Answer>), String> {
+        self.resolve_asking_from(run, None)
+    }
+
+    /// The same, for a query from the process `peer`, which its reply
+    /// carries.
+    pub fn resolve_asking_from(&self, run: &Invocation, peer: Option<u32>) -> Result<(M, Option<Answer>), String> {
         let wants = self.info(&run.name).and_then(|i| Some((i.result.clone()?, i.timeout)));
         match wants {
             Some((result, timeout)) => {
-                let (reply, rx) = Reply::pair();
+                let (reply, rx) = Reply::pair(peer);
                 let m = self.make(run, reply)?;
                 Ok((m, Some(Answer { rx, result, timeout, name: run.name.clone() })))
             }

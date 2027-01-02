@@ -13,6 +13,7 @@ pub mod graph;
 pub mod log;
 pub mod nodes;
 pub mod palette;
+pub mod peer;
 pub mod secrets;
 pub mod value;
 

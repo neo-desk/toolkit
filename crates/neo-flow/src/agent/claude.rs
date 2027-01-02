@@ -216,6 +216,8 @@ impl Backend for ClaudeCode {
             Ok(c) => c,
             Err(e) => return fail(format!("could not start Claude Code ({}): {e}", program.display())),
         };
+        // Its tools' processes are its, and so the runtime's.
+        crate::peer::started(child.id());
         let mut prompt = call.prompt.clone();
         if !call.attachments.is_empty() {
             prompt.push_str("\n\nAttached:\n");

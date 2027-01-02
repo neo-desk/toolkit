@@ -72,10 +72,16 @@ to = "b.trigger"
     )
     .unwrap();
 
+    // Granted as the person would in the editor (only the people's apps
+    // grant over the socket).
+    let text = std::fs::read_to_string(d.join("config/flows/steps.flow.toml")).unwrap();
+    let tpl = neo_flow::graph::read(&text, &serde_json::Map::new(), &neo_flow::graph::NoCatalog).unwrap();
+    let needs = neo_flow::grants::needs(&tpl, &neo_flow::graph::NoCatalog);
+    neo_flow::grants::grant(&needs, None, "a test").unwrap().save(&d.join("data/flows/steps")).unwrap();
     let mut first = start(d);
     until("neo-flow to listen", 10, || ask("list", json!({})).is_ok());
     ask("enable", json!({ "name": "steps" })).unwrap();
-    ask("grant", json!({ "name": "steps" })).unwrap();
+    assert!(ask("grant", json!({ "name": "steps" })).unwrap_err().contains("NeoShell"), "not from a test program");
     let run = ask("start", json!({ "name": "steps" })).unwrap()["runs"][0].as_i64().unwrap();
     until("b to be under way", 10, || ask("status", json!({ "name": "steps" })).is_ok_and(|s| s["tasks"].as_array().is_some_and(|t| t.iter().any(|t| t["node"] == "b"))));
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "A\n");
