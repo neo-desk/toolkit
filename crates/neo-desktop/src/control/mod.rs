@@ -79,7 +79,7 @@ impl CommandInfo {
             "name": self.name,
             "args": self.args,
             "help": self.help,
-            "params": self.params.as_ref().map(|ps| ps.iter().map(|p| json!({ "name": p.name, "type": p.ty.to_string(), "optional": p.optional })).collect::<Vec<_>>()),
+            "params": self.params.as_ref().map(|ps| ps.iter().map(param_json).collect::<Vec<_>>()),
             "schema": self.params.as_ref().map(|ps| schema::object_schema(ps)),
             "result": self.result.as_ref().map(Type::to_string),
             "result_schema": self.result.as_ref().map(Type::json_schema),
@@ -106,7 +106,7 @@ impl EventInfo {
             "name": self.name,
             "fields": self.fields,
             "help": self.help,
-            "params": self.params.iter().map(|p| json!({ "name": p.name, "type": p.ty.to_string(), "optional": p.optional })).collect::<Vec<_>>(),
+            "params": self.params.iter().map(param_json).collect::<Vec<_>>(),
             "schema": schema::object_schema(&self.params),
         })
     }
@@ -902,4 +902,14 @@ mod tests {
         assert_eq!(seen, [r#"{"event":"test.saved","fields":{"path":"/p/lib.rs"}}"#, r#"{"event":"test.saved","fields":{"path":"/p/README.md"}}"#]);
         assert_eq!(messages.try_iter().collect::<Vec<_>>(), [Msg::Picker], "the hook ran for the Rust file only");
     }
+}
+
+/// A parameter as `list commands` gives it; `target: false` only for one
+/// marked `~`, so that older readers see what they always did.
+fn param_json(p: &schema::Param) -> Value {
+    let mut v = json!({ "name": p.name, "type": p.ty.to_string(), "optional": p.optional });
+    if !p.target {
+        v["target"] = json!(false);
+    }
+    v
 }
