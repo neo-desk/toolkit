@@ -51,6 +51,41 @@ pub struct TaskRow {
 
 pub struct Log {
     db: Connection,
+    /// Secrets handed to nodes of this instance: scrubbed from everything
+    /// written.
+    hidden: std::sync::Mutex<Vec<String>>,
+}
+
+/// A question put to a person, and what came of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalRow {
+    pub id: String,
+    pub run: i64,
+    pub node: String,
+    pub n: u32,
+    pub question: String,
+    pub action: String,
+    pub value: V,
+    pub answers: Vec<String>,
+    pub form: Value,
+    pub sources: Value,
+    pub asked: f64,
+    pub deadline: f64,
+    /// waiting, answered, timeout or stopped.
+    pub state: String,
+    pub answer: Option<String>,
+    pub by: Option<String>,
+    pub fields: Option<Value>,
+}
+
+impl ApprovalRow {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id, "run": self.run, "node": self.node, "n": self.n, "question": self.question, "action": self.action,
+            "value": self.value.to_json(), "answers": self.answers, "form": self.form, "from": self.sources,
+            "asked": self.asked, "deadline": self.deadline, "state": self.state, "answer": self.answer, "by": self.by, "fields": self.fields,
+        })
+    }
 }
 
 pub fn now() -> f64 {
@@ -80,19 +115,133 @@ impl Log {
              CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, trigger TEXT NOT NULL, input TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, started REAL NOT NULL, ended REAL);
              CREATE TABLE IF NOT EXISTS firings (run INTEGER NOT NULL, node TEXT NOT NULL, n INTEGER NOT NULL, outputs TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (run, node, n));
              CREATE TABLE IF NOT EXISTS tasks (run INTEGER NOT NULL, node TEXT NOT NULL, n INTEGER NOT NULL, attempt INTEGER NOT NULL, state TEXT NOT NULL, inputs TEXT NOT NULL, result TEXT, pid INTEGER, argv TEXT, started REAL NOT NULL, ended REAL, PRIMARY KEY (run, node, n));
-             CREATE TABLE IF NOT EXISTS state (node TEXT NOT NULL, port TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (node, port));",
+             CREATE TABLE IF NOT EXISTS state (node TEXT NOT NULL, port TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (node, port));
+             CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, run INTEGER NOT NULL, node TEXT NOT NULL, n INTEGER NOT NULL, question TEXT NOT NULL, action TEXT NOT NULL, value TEXT NOT NULL, answers TEXT NOT NULL, form TEXT NOT NULL, sources TEXT NOT NULL, asked REAL NOT NULL, deadline REAL NOT NULL, state TEXT NOT NULL, answer TEXT, by TEXT, fields TEXT, ended REAL);
+             CREATE TABLE IF NOT EXISTS usage (run INTEGER NOT NULL, node TEXT NOT NULL, n INTEGER NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, dollars REAL NOT NULL, turns INTEGER NOT NULL, at REAL NOT NULL);",
         )
         .map_err(err)?;
-        Ok(Self { db })
+        Ok(Self { db, hidden: std::sync::Mutex::new(vec![]) })
+    }
+
+    /// Keeps `secret` out of everything written from now on.
+    pub fn hide(&self, secret: &str) {
+        if let Ok(mut h) = self.hidden.lock()
+            && !h.iter().any(|s| s == secret)
+        {
+            h.push(secret.to_owned());
+        }
+    }
+
+    fn clean(&self, text: String) -> String {
+        match self.hidden.lock() {
+            Ok(h) if !h.is_empty() => crate::secrets::scrub(&text, &h),
+            _ => text,
+        }
+    }
+
+    fn clean_outputs(&self, o: &Outputs) -> String {
+        self.clean(outputs_json(o).to_string())
+    }
+
+    /// A question put to a person, or the same one asked again after a
+    /// restart (kept as it was).
+    pub fn approval_asked(&self, a: &ApprovalRow) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO approvals (id, run, node, n, question, action, value, answers, form, sources, asked, deadline, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'waiting')",
+                params![
+                    a.id,
+                    a.run,
+                    a.node,
+                    a.n,
+                    self.clean(a.question.clone()),
+                    self.clean(a.action.clone()),
+                    self.clean(a.value.to_json().to_string()),
+                    json!(a.answers).to_string(),
+                    a.form.to_string(),
+                    self.clean(a.sources.to_string()),
+                    a.asked,
+                    a.deadline
+                ],
+            )
+            .map_err(err)
+            .map(drop)
+    }
+
+    pub fn approval_ended(&self, id: &str, state: &str, answer: Option<&str>, by: Option<&str>, fields: Option<&Value>) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE approvals SET state = ?2, answer = ?3, by = ?4, fields = ?5, ended = ?6 WHERE id = ?1",
+                params![id, state, answer, by, fields.map(|f| self.clean(f.to_string())), now()],
+            )
+            .map_err(err)
+            .map(drop)
+    }
+
+    fn approval_row(r: &rusqlite::Row) -> rusqlite::Result<ApprovalRow> {
+        let j = |i: usize| -> rusqlite::Result<Value> { Ok(r.get::<_, Option<String>>(i)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)) };
+        Ok(ApprovalRow {
+            id: r.get(0)?,
+            run: r.get(1)?,
+            node: r.get(2)?,
+            n: r.get(3)?,
+            question: r.get(4)?,
+            action: r.get(5)?,
+            value: V::from_json(&j(6)?),
+            answers: j(7)?.as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
+            form: j(8)?,
+            sources: j(9)?,
+            asked: r.get(10)?,
+            deadline: r.get(11)?,
+            state: r.get(12)?,
+            answer: r.get(13)?,
+            by: r.get(14)?,
+            fields: r.get::<_, Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok()),
+        })
+    }
+
+    const APPROVAL: &str = "SELECT id, run, node, n, question, action, value, answers, form, sources, asked, deadline, state, answer, by, fields FROM approvals";
+
+    pub fn approval(&self, id: &str) -> Result<Option<ApprovalRow>, String> {
+        self.db.query_row(&format!("{} WHERE id = ?1", Self::APPROVAL), [id], Self::approval_row).optional().map_err(err)
+    }
+
+    pub fn approvals(&self, run: i64) -> Result<Vec<ApprovalRow>, String> {
+        let mut q = self.db.prepare(&format!("{} WHERE run = ?1 ORDER BY asked", Self::APPROVAL)).map_err(err)?;
+        q.query_map([run], Self::approval_row).map_err(err)?.collect::<Result<_, _>>().map_err(err)
+    }
+
+    /// What an agent used: tokens, dollars and turns.
+    pub fn add_usage(&self, run: i64, node: &str, n: u32, tokens: u64, dollars: f64, turns: u64) -> Result<(), String> {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.db
+            .execute("INSERT INTO usage (run, node, n, day, tokens, dollars, turns, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![run, node, n, day, tokens as i64, dollars, turns as i64, now()])
+            .map_err(err)
+            .map(drop)
+    }
+
+    /// Tokens, dollars and turns used in a run.
+    pub fn run_usage(&self, run: i64) -> Result<(u64, f64, u64), String> {
+        self.db
+            .query_row("SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(dollars), 0.0), COALESCE(SUM(turns), 0) FROM usage WHERE run = ?1", [run], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get::<_, i64>(2)? as u64)))
+            .map_err(err)
+    }
+
+    /// Tokens and dollars used today, by every run.
+    pub fn day_usage(&self) -> Result<(u64, f64), String> {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.db
+            .query_row("SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(dollars), 0.0) FROM usage WHERE day = ?1", [day], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))
+            .map_err(err)
     }
 
     pub fn start_run(&self, trigger: &str, input: &V) -> Result<i64, String> {
-        self.db.execute("INSERT INTO runs (trigger, input, state, started) VALUES (?1, ?2, 'running', ?3)", params![trigger, input.to_json().to_string(), now()]).map_err(err)?;
+        self.db.execute("INSERT INTO runs (trigger, input, state, started) VALUES (?1, ?2, 'running', ?3)", params![trigger, self.clean(input.to_json().to_string()), now()]).map_err(err)?;
         Ok(self.db.last_insert_rowid())
     }
 
     pub fn end_run(&self, run: i64, state: &str, reason: Option<&str>) -> Result<(), String> {
-        self.db.execute("UPDATE runs SET state = ?2, reason = ?3, ended = ?4 WHERE id = ?1", params![run, state, reason, now()]).map_err(err).map(drop)
+        self.db.execute("UPDATE runs SET state = ?2, reason = ?3, ended = ?4 WHERE id = ?1", params![run, state, reason.map(|r| self.clean(r.to_owned())), now()]).map_err(err).map(drop)
     }
 
     fn row(r: &rusqlite::Row) -> rusqlite::Result<RunRow> {
@@ -131,7 +280,7 @@ impl Log {
 
     pub fn save_firing(&self, run: i64, node: &str, n: u32, outputs: &Outputs) -> Result<(), String> {
         self.db
-            .execute("INSERT OR REPLACE INTO firings (run, node, n, outputs, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![run, node, n, outputs_json(outputs).to_string(), now()])
+            .execute("INSERT OR REPLACE INTO firings (run, node, n, outputs, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![run, node, n, self.clean_outputs(outputs), now()])
             .map_err(err)
             .map(drop)
     }
@@ -159,7 +308,7 @@ impl Log {
         self.db
             .execute(
                 "INSERT OR REPLACE INTO tasks (run, node, n, attempt, state, inputs, result, pid, argv, started, ended) VALUES (?1, ?2, ?3, ?4, 'started', ?5, NULL, NULL, NULL, ?6, NULL)",
-                params![run, node, n, attempt, inputs.to_string(), now()],
+                params![run, node, n, attempt, self.clean(inputs.to_string()), now()],
             )
             .map_err(err)
             .map(drop)
@@ -173,13 +322,13 @@ impl Log {
 
     pub fn task_ended(&self, run: i64, node: &str, n: u32, state: &str, result: Option<&Outputs>) -> Result<(), String> {
         self.db
-            .execute("UPDATE tasks SET state = ?4, result = ?5, ended = ?6 WHERE run = ?1 AND node = ?2 AND n = ?3", params![run, node, n, state, result.map(|r| outputs_json(r).to_string()), now()])
+            .execute("UPDATE tasks SET state = ?4, result = ?5, ended = ?6 WHERE run = ?1 AND node = ?2 AND n = ?3", params![run, node, n, state, result.map(|r| self.clean_outputs(r)), now()])
             .map_err(err)
             .map(drop)
     }
 
     pub fn save_state(&self, node: &str, port: &str, v: &V) -> Result<(), String> {
-        self.db.execute("INSERT OR REPLACE INTO state (node, port, value) VALUES (?1, ?2, ?3)", params![node, port, v.to_json().to_string()]).map_err(err).map(drop)
+        self.db.execute("INSERT OR REPLACE INTO state (node, port, value) VALUES (?1, ?2, ?3)", params![node, port, self.clean(v.to_json().to_string())]).map_err(err).map(drop)
     }
 
     pub fn load_state(&self) -> Result<Vec<(String, String, V)>, String> {
@@ -224,6 +373,9 @@ impl Log {
         out["input"] = r.input.to_json();
         out["firings"] = json!(firings);
         out["tasks"] = json!(tasks);
+        out["approvals"] = json!(self.approvals(run)?.iter().map(ApprovalRow::to_json).collect::<Vec<_>>());
+        let (tokens, dollars, turns) = self.run_usage(run)?;
+        out["usage"] = json!({ "tokens": tokens, "dollars": dollars, "turns": turns });
         Ok(out)
     }
 }

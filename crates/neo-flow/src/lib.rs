@@ -3,14 +3,17 @@
 //! logged so that it can be looked at and resumed. See the Neo Flow design
 //! doc; this is its phase 1.
 
+pub mod agent;
 pub mod apps;
 pub mod daemon;
 pub mod draft;
 pub mod engine;
+pub mod grants;
 pub mod graph;
 pub mod log;
 pub mod nodes;
 pub mod palette;
+pub mod secrets;
 pub mod value;
 
 use std::path::PathBuf;
