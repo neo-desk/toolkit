@@ -16,7 +16,10 @@ pub struct Text {
     width: Length,
     align: Align,
     wrap: bool,
+    max_lines: Option<usize>,
     layout: Option<TextLayout>,
+    /// With a most lines, each line as it is drawn.
+    lines: Vec<TextLayout>,
 }
 
 impl Text {
@@ -31,7 +34,9 @@ impl Text {
             width: Length::Shrink,
             align: Align::Start,
             wrap: true,
+            max_lines: None,
             layout: None,
+            lines: Vec::new(),
         }
     }
 
@@ -78,6 +83,51 @@ impl Text {
         self.wrap = false;
         self
     }
+
+    /// Wraps onto at most `most` lines, the last cut short with an
+    /// ellipsis if the text needs more: as a file manager shows names.
+    pub fn max_lines(mut self, most: usize) -> Self {
+        self.wrap = true;
+        self.max_lines = Some(most.max(1));
+        self
+    }
+}
+
+/// One line of wrapped text, and whether more text followed it.
+struct Line {
+    text: String,
+    more: bool,
+}
+
+/// The lines `layout` wrapped `content` onto, at most `most` of them, the
+/// last of which says whether any text was left over. `None` where the
+/// layout's lines can't be told apart.
+fn wrapped_lines(content: &str, layout: &TextLayout, most: usize) -> Option<Vec<Line>> {
+    let height = layout.line_height();
+    if height <= 0.0 {
+        return None;
+    }
+    let count = (layout.size().h / height).round().max(1.0) as usize;
+    // Where each line starts: the byte at its left end.
+    let mut starts = vec![0];
+    for k in 1..count {
+        let at = layout.hit(Point::new(0.0, height * (k as f32 + 0.5)));
+        if at <= *starts.last()? || at > content.len() || !content.is_char_boundary(at) {
+            return None;
+        }
+        starts.push(at);
+    }
+    let shown = count.min(most);
+    Some(
+        (0..shown)
+            .map(|k| {
+                let last = k + 1 == shown;
+                let end = if last { content.len() } else { starts[k + 1] };
+                // The last line shown holds all that is left, for cutting short.
+                Line { text: content[starts[k]..end].trim().to_string(), more: last && count > most }
+            })
+            .collect(),
+    )
 }
 
 /// Shorthand for [`Text::new`].
@@ -127,6 +177,38 @@ impl<M> Widget<M> for Text {
             let shortened = if fits == 0 { "…".to_string() } else { chars[..fits].iter().collect::<String>().trim_end().to_string() + "…" };
             layout = cx.text().layout(&shortened, &style, None);
         }
+        // Wrapped text with a most lines it may take: each line laid out on
+        // its own, so each is aligned on its own (a centred name centres
+        // its second line too), the last cut short with an ellipsis where
+        // the text would take more.
+        self.lines.clear();
+        if let (Some(most), Some(w)) = (self.max_lines, max_w.filter(|w| w.is_finite()))
+            && let Some(lines) = wrapped_lines(&content, &layout, most)
+            && lines.len() > 1
+        {
+            let count = lines.len();
+            for (i, line) in lines.into_iter().enumerate() {
+                let mut one = cx.text().layout(&line.text, &style, None);
+                if i + 1 == count && (line.more || one.size().w > w) {
+                    let chars: Vec<char> = line.text.chars().collect();
+                    let cut = |n: usize| chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
+                    let (mut fits, mut too_long) = (0, chars.len() + 1);
+                    while fits + 1 < too_long {
+                        let mid = (fits + too_long) / 2;
+                        if cx.text().layout(&cut(mid.min(chars.len())), &style, None).size().w <= w {
+                            fits = mid;
+                        } else {
+                            too_long = mid;
+                        }
+                    }
+                    one = cx.text().layout(&cut(fits.min(chars.len())), &style, None);
+                }
+                self.lines.push(one);
+            }
+            let size = Size::new(self.lines.iter().map(|l| l.size().w).fold(0.0, f32::max), self.lines.iter().map(|l| l.size().h).sum());
+            self.layout = Some(layout);
+            return limits.resolve(size);
+        }
         let size = limits.resolve(layout.size());
         self.layout = Some(layout);
         size
@@ -135,6 +217,15 @@ impl<M> Widget<M> for Text {
     fn draw(&self, cx: &mut DrawCx) {
         let Some(layout) = &self.layout else { return };
         let b = cx.bounds();
+        if !self.lines.is_empty() {
+            let color = self.tone.resolve(cx.content_color(), &cx.theme().palette());
+            let mut y = b.y;
+            for line in &self.lines {
+                cx.scene.text(line, Point::new(b.x + self.align.offset(b.w - line.size().w), y), color);
+                y += line.size().h;
+            }
+            return;
+        }
         let x = b.x + self.align.offset(b.w - layout.size().w);
         let color = self.tone.resolve(cx.content_color(), &cx.theme().palette());
         cx.scene.text(layout, Point::new(x, b.y), color);
