@@ -1311,6 +1311,15 @@ fn files_and_sites_are_checked_inside_lists_records_and_unknown_commands() {
             assert!(reason.contains("outside the folders") || reason.contains("not on a site"), "{reason}");
         }
     }
+    // An argument the command doesn't declare, given by an agent, is
+    // looked at too.
+    let w = caller_world("name = \"x\"\n[needs]\nfolders = [\"DIR/ok\"]\nhosts = [\"example.com\"]\n[[node]]\nid = \"go\"\nkind = \"manual\"\n[[node]]\nid = \"a\"\nkind = \"agent\"\nprompt = \"go\"\nsystem = 'web_get {\"where\": {\"site\": \"https://example.com/\"}, \"extra\": \"/etc/passwd\"}'\n[[node]]\nid = \"c\"\nkind = \"command\"\ncommand = \"web.get\"\n[[wire]]\nfrom = \"go.out\"\nto = \"a.trigger\"\n[[wire]]\nfrom = \"c.tool\"\nto = \"a.tools\"\n", Arc::new(Files { done: done.clone() }));
+    w.enable(None);
+    done.lock().unwrap().clear();
+    let run = w.start();
+    w.until("end", || w.ended(run).is_some());
+    assert!(done.lock().unwrap().is_empty(), "{:?}", w.said.lock().unwrap());
+    assert!(w.said.lock().unwrap().iter().any(|s| s.contains("extra is /etc/passwd, outside the folders")), "{:?}", w.said.lock().unwrap());
     // A link out of a granted folder is followed.
     #[cfg(unix)]
     {

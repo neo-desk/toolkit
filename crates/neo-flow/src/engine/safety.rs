@@ -168,10 +168,8 @@ impl Engine {
                 // arguments, within what was granted.
                 for (k, v) in &args {
                     let ty = match params {
-                        Some(ps) => match ps.iter().find(|p| &p.name == k) {
-                            Some(p) => Some(&p.ty),
-                            None => continue,
-                        },
+                        // One it doesn't declare is looked at as of no type.
+                        Some(ps) => ps.iter().find(|p| &p.name == k).map(|p| &p.ty),
                         None => None,
                     };
                     let mut found = vec![];
