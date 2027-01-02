@@ -168,11 +168,16 @@ fn bundle_id(bundle: &Path) -> Option<String> {
 /// Every bundle of the app on a Mac, whatever it is called: found by its
 /// identifier, so `Neo Files.app` from before the rename is found as well.
 fn bundles(listing: &Listing, at: &Places) -> Vec<PathBuf> {
+    bundles_of(listing.app.id, at)
+}
+
+/// Every bundle in the Mac's app folders whose Info.plist names `id`.
+pub(crate) fn bundles_of(id: &str, at: &Places) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for folder in &at.app_folders {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e == "app") && bundle_id(&path).as_deref() == Some(listing.app.id) && !found.contains(&path) {
+            if path.extension().is_some_and(|e| e == "app") && bundle_id(&path).as_deref() == Some(id) && !found.contains(&path) {
                 found.push(path);
             }
         }
@@ -214,12 +219,27 @@ pub fn traces(listing: &Listing, at: &Places) -> Vec<Trace> {
             add(at.start_menu.join(format!("{}.lnk", app.former)), Kind::App, "its Start menu shortcut");
         }
     }
-    // A copy put in place with `cargo install`.
-    let exe = if at.system == System::Windows { format!("{}.exe", app.bin) } else { app.bin.to_owned() };
-    add(at.cargo_bin.join(exe), Kind::App, "a copy built with cargo");
+    // What comes with it, beside its program: inside the bundle on a Mac.
+    for helper in listing.helpers {
+        match at.system {
+            System::Mac => {}
+            System::Linux => add(at.prefix.join("bin").join(helper), Kind::App, "the program that comes with it"),
+            System::Windows => {
+                add(at.programs.join(format!("{helper}.exe")), Kind::App, "the program that comes with it");
+                add(at.programs.join(format!("{helper}.exe.old")), Kind::App, "the copy an update replaced");
+            }
+        }
+    }
+    // A copy put in place with `cargo install`, with what comes with it.
+    for bin in std::iter::once(app.bin).chain(listing.helpers.iter().copied()) {
+        let exe = if at.system == System::Windows { format!("{bin}.exe") } else { bin.to_owned() };
+        add(at.cargo_bin.join(exe), Kind::App, "a copy built with cargo");
+    }
     // The notes of which build it is, and of what updating has done.
-    for note in ["build", "installed", "told", "lock"] {
-        add(at.config.join("updates").join(format!("{}.{note}", app.bin)), Kind::App, "its version notes");
+    for bin in std::iter::once(app.bin).chain(listing.helpers.iter().copied()) {
+        for note in ["build", "installed", "told", "lock"] {
+            add(at.config.join("updates").join(format!("{bin}.{note}")), Kind::App, "its version notes");
+        }
     }
     for c in caches(app.bin, at) {
         add(c, Kind::App, "its cache");
@@ -292,11 +312,15 @@ pub fn stop(listing: &Listing) {
     if me.as_deref() == Some(listing.app.bin) {
         return;
     }
-    if cfg!(windows) {
-        let _ = Command::new("taskkill").args(["/IM", &format!("{}.exe", listing.app.bin)]).output();
-    } else {
-        // SIGTERM: the app is asked to end, as when the computer shuts down.
-        let _ = Command::new("pkill").args(["-x", listing.app.bin]).output();
+    // What comes with it too, such as Neo Flow's runtime, which would go
+    // on running the flows.
+    for bin in std::iter::once(listing.app.bin).chain(listing.helpers.iter().copied()) {
+        if cfg!(windows) {
+            let _ = Command::new("taskkill").args(["/IM", &format!("{bin}.exe")]).output();
+        } else {
+            // SIGTERM: the app is asked to end, as when the computer shuts down.
+            let _ = Command::new("pkill").args(["-x", bin]).output();
+        }
     }
 }
 
@@ -439,6 +463,34 @@ mod tests {
         remove(&found, true, at.system).unwrap();
         assert!(traces(apollo, &at).is_empty());
         assert!(h.join(".local/bin/neo-files").exists() && h.join(".local/share/applications").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn neo_flows_runtime_goes_with_it_everywhere() {
+        let flow = catalog::find("flow-editor").unwrap();
+        let root = temp("flow-linux");
+        let at = places(&root, System::Linux);
+        put(&at.prefix.join("bin/neo-flow-editor"), "program");
+        put(&at.prefix.join("bin/neo-flow"), "runtime");
+        put(&at.cargo_bin.join("neo-flow"), "built with cargo");
+        put(&at.config.join("updates/neo-flow.build"), "version = \"0.1.0\"");
+        let found = traces(flow, &at);
+        for p in [at.prefix.join("bin/neo-flow"), at.cargo_bin.join("neo-flow"), at.config.join("updates/neo-flow.build")] {
+            assert!(found.iter().any(|t| t.place == Place::Path(p.clone()) && t.kind == Kind::App), "{} {found:?}", p.display());
+        }
+        remove(&found, false, at.system).unwrap();
+        assert!(!at.prefix.join("bin/neo-flow").exists());
+        std::fs::remove_dir_all(root).unwrap();
+
+        let root = temp("flow-windows");
+        let at = places(&root, System::Windows);
+        put(&at.programs.join("neo-flow-editor.exe"), "program");
+        put(&at.programs.join("neo-flow.exe"), "runtime");
+        put(&at.programs.join("neo-flow.exe.old"), "replaced runtime");
+        let found = traces(flow, &at);
+        assert!(found.iter().any(|t| t.place == Place::Path(at.programs.join("neo-flow.exe"))));
+        assert!(found.iter().any(|t| t.place == Place::Path(at.programs.join("neo-flow.exe.old"))));
         std::fs::remove_dir_all(root).unwrap();
     }
 

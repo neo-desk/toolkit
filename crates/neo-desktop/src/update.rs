@@ -526,6 +526,26 @@ fn note_waiting_in(state: &Path, app: &str, why: Option<&str>) {
     }
 }
 
+/// Where the running program was moved to while it ran, if it was: on
+/// macOS, its bundle renamed under it. The system goes on naming the path
+/// it was started from, which no longer is.
+static MOVED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Says that the running program is now at `exe`, as when its bundle was
+/// renamed while it ran, so that what updating notes, installs and starts
+/// again is there and not at the path it was started from.
+pub fn program_moved_to(exe: &Path) {
+    *MOVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(exe.to_owned());
+}
+
+/// The running program: where it was moved to, else where the system says.
+fn own_exe() -> std::io::Result<PathBuf> {
+    match MOVED.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(exe) => Ok(exe),
+        None => std::env::current_exe(),
+    }
+}
+
 /// Notes the build that is running, as [`Record`] says, once when the app
 /// starts. Not done for a program run from Cargo's build folder (`cargo
 /// run`, a test), which is not an installed app: Cargo marks that folder
@@ -536,7 +556,7 @@ fn record_running(app: &str) {
 }
 
 fn record_running_now(app: &str) {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = own_exe() else { return };
     let exe = exe.canonicalize().unwrap_or(exe);
     if exe.ancestors().any(|d| d.join("CACHEDIR.TAG").is_file()) {
         return;
@@ -854,7 +874,7 @@ fn set(status: Status) {
 /// Looks at the channel and does what is called for. `asked` is a look
 /// the user asked for, which says what it found even if it said so before.
 fn run(app: &str, channel: Channel, install_it: bool, auto: bool, asked: bool) {
-    let outcome = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
+    let outcome = own_exe().map_err(|e| e.to_string()).and_then(|exe| {
         // Not through a link: the program itself is replaced.
         let exe = exe.canonicalize().unwrap_or(exe);
         let here = Here { build: Build::current(), exe, state: state_dir() };
@@ -876,7 +896,7 @@ fn run(app: &str, channel: Channel, install_it: bool, auto: bool, asked: bool) {
 
 /// The program to start again on, and what it was started with.
 fn restart_command() -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
-    let exe = placed(std::env::current_exe().ok()?);
+    let exe = placed(own_exe().ok()?);
     Some((exe.canonicalize().unwrap_or(exe), std::env::args_os().skip(1).collect()))
 }
 
@@ -893,6 +913,16 @@ fn placed(exe: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod restart_tests {
     use super::*;
+
+    #[test]
+    fn a_program_moved_while_it_runs_is_started_again_from_where_it_is_now() {
+        let moved = PathBuf::from("/Applications/NeoToolbox.app/Contents/MacOS/neo-installer");
+        program_moved_to(&moved);
+        assert_eq!(own_exe().unwrap(), moved);
+        assert_eq!(restart_command().unwrap().0, moved, "not the path it was started from");
+        *MOVED.lock().unwrap() = None;
+        assert_eq!(own_exe().unwrap(), std::env::current_exe().unwrap());
+    }
 
     #[test]
     fn the_new_program_is_started_from_where_the_old_one_was() {
