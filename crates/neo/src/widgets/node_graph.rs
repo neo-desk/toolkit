@@ -13,8 +13,9 @@
 //! refusal is shown at the pointer in the app's own words.
 //!
 //! Wires that carry things that happen (events) are dashed; wires that
-//! carry a value at every moment (behaviors) are solid. A wire can be lit
-//! with the last value that passed along it.
+//! carry a value at every moment (behaviors) are solid; wires that put a
+//! whole box into another's slot (a tool into an agent) are dotted and
+//! thick. A wire can be lit with the last value that passed along it.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -31,6 +32,9 @@ use crate::{FocusRing, ThemeCx};
 pub enum PortKind {
     Event,
     Behavior,
+    /// Not a value: the whole box, put into another's slot (a tool into
+    /// an agent's Tools).
+    Slot,
 }
 
 /// One input or output of a box.
@@ -558,6 +562,7 @@ impl<M: 'static> Widget<M> for NodeGraph<M> {
             match w.kind {
                 PortKind::Behavior => cx.scene.polyline(&pts, thick, color),
                 PortKind::Event => dashed(cx, &pts, thick, color, 7.0 * z.max(0.5)),
+                PortKind::Slot => dashed(cx, &pts, thick * 1.6, color, 3.0 * z.max(0.5)),
             }
         }
 
@@ -600,13 +605,14 @@ impl<M: 'static> Widget<M> for NodeGraph<M> {
                 let d = 8.0 * z;
                 cx.scene.fill(Rect::new(right - d, r.y + (HEADER * z - d) * 0.5, d, d), d * 0.5, c, None);
             }
-            // Ports: behaviors round, events square.
+            // Ports: behaviors round, events square, slots a wide bar.
             for (output, ports, labels) in [(false, &n.ins, &t.ins), (true, &n.outs, &t.outs)] {
                 for (j, q) in ports.iter().enumerate() {
                     let at = self.port_screen(origin, i, pos, output, j);
                     let d = 10.0 * z;
                     let round = if q.kind == PortKind::Behavior { d * 0.5 } else { 2.0 * z };
-                    cx.scene.fill(Rect::new(at.x - d * 0.5, at.y - d * 0.5, d, d), round, q.color, Some((1.5 * z, p.surface)));
+                    let (w, h) = if q.kind == PortKind::Slot { (d * 0.7, d * 1.6) } else { (d, d) };
+                    cx.scene.fill(Rect::new(at.x - w * 0.5, at.y - h * 0.5, w, h), round, q.color, Some((1.5 * z, p.surface)));
                     let ls = labels[j].size();
                     let x = if output { at.x - 10.0 * z - ls.w } else { at.x + 10.0 * z };
                     cx.scene.text(&labels[j], Point::new(x, at.y - ls.h * 0.5), p.muted);
@@ -643,6 +649,7 @@ impl<M: 'static> Widget<M> for NodeGraph<M> {
             match out.kind {
                 PortKind::Behavior => cx.scene.polyline(&pts, 2.5, out.color),
                 PortKind::Event => dashed(cx, &pts, 2.5, out.color, 7.0),
+                PortKind::Slot => dashed(cx, &pts, 4.0, out.color, 3.0),
             }
             if let Some(why) = &self.refusal {
                 cx.scene.push_layer();

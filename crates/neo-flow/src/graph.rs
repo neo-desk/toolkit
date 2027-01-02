@@ -41,6 +41,10 @@ use serde_json::{Map, Value, json};
 pub enum Flow {
     Event,
     Behavior,
+    /// Not a value: a whole node, put into another's slot (a command into
+    /// an agent's tools, a memory into its memory). A slot input takes
+    /// many wires.
+    Slot,
 }
 
 impl Flow {
@@ -48,6 +52,16 @@ impl Flow {
         match self {
             Flow::Event => "an event",
             Flow::Behavior => "a behavior",
+            Flow::Slot => "a slot",
+        }
+    }
+
+    /// As the palette writes it: `event`, `behavior`, `slot`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Flow::Event => "event",
+            Flow::Behavior => "behavior",
+            Flow::Slot => "slot",
         }
     }
 }
@@ -88,9 +102,15 @@ pub enum Kind {
     Gate,
     Delay,
     Debounce,
+    /// A model in a loop, reaching only the nodes wired into its tools.
+    Agent,
+    /// Asks a person, and goes on down the branch of their answer.
+    Approval,
+    /// Named blocks of text an agent can read and change, kept by the runtime.
+    Memory,
 }
 
-const KINDS: [(&str, Kind); 16] = [
+const KINDS: [(&str, Kind); 19] = [
     ("event", Kind::Event),
     ("command", Kind::Command),
     ("setting", Kind::Setting),
@@ -107,7 +127,24 @@ const KINDS: [(&str, Kind); 16] = [
     ("gate", Kind::Gate),
     ("delay", Kind::Delay),
     ("debounce", Kind::Debounce),
+    ("agent", Kind::Agent),
+    ("approval", Kind::Approval),
+    ("memory", Kind::Memory),
 ];
+
+/// The answers an approval gives when its template names none.
+pub const DEFAULT_ANSWERS: [&str; 2] = ["allow", "deny"];
+
+/// An approval's answers: `answers` as written, else allow and deny.
+pub fn answers(node: &Node) -> Vec<String> {
+    match node.settings.get("answers").and_then(Value::as_array) {
+        Some(a) if !a.is_empty() => a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect(),
+        _ => DEFAULT_ANSWERS.map(str::to_owned).to_vec(),
+    }
+}
+
+/// The backends an agent can use.
+pub const BACKENDS: [&str; 2] = ["claude-code", "anthropic"];
 
 impl Kind {
     pub fn word(self) -> &'static str {
@@ -117,6 +154,11 @@ impl Kind {
     /// Whether it does something outside the flow, and so runs as a
     /// logged task that is never repeated once done.
     pub fn effectful(self) -> bool {
+        matches!(self, Kind::Command | Kind::Program | Kind::Agent | Kind::Approval)
+    }
+
+    /// Whether it can be put into an agent's tools.
+    pub fn tool(self) -> bool {
         matches!(self, Kind::Command | Kind::Program)
     }
 
@@ -235,6 +277,98 @@ pub struct Template {
     pub nodes: Vec<Node>,
     pub wires: Vec<Wire>,
     pub limits: Limits,
+    /// What may be a mistake but runs: a reader agent with tools that
+    /// act, an outward command that will ask each time.
+    pub warnings: Vec<Warning>,
+}
+
+/// Something in a template worth a second look, on a wire or a node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Warning {
+    pub from: Option<PortRef>,
+    pub to: Option<PortRef>,
+    pub node: Option<String>,
+    pub text: String,
+}
+
+impl Warning {
+    pub fn to_json(&self) -> Value {
+        json!({ "from": self.from.as_ref().map(ToString::to_string), "to": self.to.as_ref().map(ToString::to_string), "node": self.node, "text": self.text })
+    }
+}
+
+/// What a node does when it runs: a command's declared effect (outward if
+/// it declares none), change for a program, none for the rest.
+pub fn effect_of(node: &Node, catalog: &dyn Catalog) -> Option<Effect> {
+    match node.kind {
+        Kind::Command => Some(node.text("command").and_then(|c| catalog.command(c)).and_then(|s| s.effect).unwrap_or(Effect::Outward)),
+        Kind::Program => Some(Effect::Change),
+        _ => None,
+    }
+}
+
+/// Nodes that feed `id` by value wires (events and behaviors), and those
+/// that feed them, and so on.
+pub fn upstream<'a>(id: &str, nodes: &'a [Node], wires: &[Wire]) -> Vec<&'a Node> {
+    let mut seen: Vec<&str> = vec![id];
+    let mut todo = vec![id.to_owned()];
+    let mut out = vec![];
+    while let Some(cur) = todo.pop() {
+        for w in wires {
+            if w.from.port == "tool" || w.from.port == "memory" {
+                continue;
+            }
+            if w.to.iter().any(|t| t.node == cur) && !seen.contains(&w.from.node.as_str())
+                && let Some(n) = nodes.iter().find(|n| n.id == w.from.node)
+            {
+                seen.push(&n.id);
+                out.push(n);
+                todo.push(n.id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Whether what reaches a node can come from somewhere anyone could have
+/// written: an app's event, setting or answer, a program, an agent. The
+/// first such node is named.
+pub fn untrusted_source(id: &str, nodes: &[Node], wires: &[Wire]) -> Option<String> {
+    upstream(id, nodes, wires).into_iter().find(|n| matches!(n.kind, Kind::Event | Kind::Setting | Kind::Command | Kind::Program | Kind::Agent)).map(|n| n.id.clone())
+}
+
+fn warn(nodes: &[Node], wires: &[Wire], catalog: &dyn Catalog) -> Vec<Warning> {
+    let mut out = vec![];
+    for agent in nodes.iter().filter(|n| n.kind == Kind::Agent) {
+        let Some(source) = untrusted_source(&agent.id, nodes, wires) else { continue };
+        for w in wires.iter().filter(|w| w.from.port == "tool") {
+            for t in w.to.iter().filter(|t| t.node == agent.id && t.port == "tools") {
+                let Some(tool) = nodes.iter().find(|n| n.id == w.from.node) else { continue };
+                let effect = effect_of(tool, catalog);
+                if matches!(effect, Some(Effect::Change | Effect::Outward)) {
+                    out.push(Warning {
+                        from: Some(w.from.clone()),
+                        to: Some(t.clone()),
+                        node: None,
+                        text: format!(
+                            "{} reads what {source} gives, which anyone could have written, and can use {}, which {}. Readers shouldn't act: let one agent read and sum up with no tools, and a second one with the tools see only its summary.",
+                            agent.id,
+                            tool.id,
+                            if effect == Some(Effect::Outward) { "sends, posts or deletes for good" } else { "changes things" }
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    for n in nodes.iter().filter(|n| n.kind == Kind::Command) {
+        let asks = n.text("ask") == Some("each time");
+        let approved = upstream(&n.id, nodes, wires).iter().any(|u| u.kind == Kind::Approval);
+        if effect_of(n, catalog) == Some(Effect::Outward) && !asks && !approved {
+            out.push(Warning { from: None, to: None, node: Some(n.id.clone()), text: format!("{} reaches other people or can't be undone, and no Approval comes before it: it will ask you each time it runs.", n.id) });
+        }
+    }
+    out
 }
 
 /// The newest template format this runtime reads.
@@ -361,7 +495,7 @@ pub fn ports(node: &Node, catalog: &dyn Catalog) -> Ports {
                 Some(s) => s.result.clone().unwrap_or(Type::Bool),
                 None => any,
             };
-            p.outs = vec![port("result", E, result), port("error", E, Type::Text)];
+            p.outs = vec![port("result", E, result), port("error", E, Type::Text), port("tool", Flow::Slot, Type::Any)];
         }
         Kind::Setting => p.outs = vec![port("value", B, any)],
         Kind::Program => {
@@ -374,8 +508,20 @@ pub fn ports(node: &Node, catalog: &dyn Catalog) -> Ports {
                 port("json", E, Type::Json),
                 port("exit", E, Type::Integer),
                 port("error", E, Type::Text),
+                port("tool", Flow::Slot, Type::Any),
             ];
         }
+        Kind::Agent => {
+            p.ins = vec![port("trigger", E, Type::Any), port("prompt", E, Type::Text), port("attachments", E, Type::List(Box::new(Type::Any))), port("tools", Flow::Slot, Type::Any), port("memory", Flow::Slot, Type::Any)];
+            p.outs = vec![port("answer", E, Type::Text), port("transcript", E, Type::Json), port("stopped-why", E, Type::Text), port("error", E, Type::Text)];
+        }
+        Kind::Approval => {
+            p.ins = vec![port("value", E, Type::Any), port("question", E, Type::Text)];
+            p.outs = answers(node).iter().map(|a| port(a, E, Type::Any)).collect();
+            p.outs.push(port("timeout", E, Type::Any));
+            p.outs.push(port("answer", E, schema::parse_type("{answer: text, by: text, fields: json}").expect("a type")));
+        }
+        Kind::Memory => p.outs = vec![port("memory", Flow::Slot, Type::Any), port("blocks", B, Type::Json)],
         Kind::Map => {
             p.ins = vec![port("in", E, any.clone())];
             let out = if node.settings.contains_key("template") { Type::Text } else { any };
@@ -580,15 +726,31 @@ pub fn read(text: &str, bound: &Map<String, Value>, catalog: &dyn Catalog) -> Re
                 continue;
             };
             if out.flow != inp.flow {
-                let how = match out.flow {
-                    Flow::Event => "put a hold node between them to keep its latest value",
-                    Flow::Behavior => "read it when something happens with a snapshot node",
+                let how = match (out.flow, inp.flow) {
+                    (Flow::Slot, _) => "a tool or a memory goes into an agent's tools or memory",
+                    (_, Flow::Slot) => "only a command, a program or a memory goes into a slot, by its tool or memory port",
+                    (Flow::Event, _) => "put a hold node between them to keep its latest value",
+                    (Flow::Behavior, _) => "read it when something happens with a snapshot node",
                 };
                 problems.push(format!("wire from {from} to {t}: {from} is {} and {t} takes {}; {how}", out.flow.word(), inp.flow.word()));
                 continue;
             }
             if !fits(&out.ty, &inp.ty) {
                 problems.push(format!("wire from {from} to {t}: {from} gives {} and {t} takes {}", out.ty.describe(), inp.ty.describe()));
+                continue;
+            }
+            if inp.flow == Flow::Slot {
+                let from_kind = nodes.iter().find(|n| n.id == from.node).map(|n| n.kind);
+                let fits_slot = match t.port.as_str() {
+                    "tools" => from_kind.is_some_and(Kind::tool),
+                    "memory" => from_kind == Some(Kind::Memory),
+                    _ => false,
+                };
+                if !fits_slot {
+                    problems.push(format!("wire from {from} to {t}: {} takes {}", t.port, if t.port == "tools" { "commands and programs, by their tool port" } else { "memory nodes" }));
+                    continue;
+                }
+                targets.push(t);
                 continue;
             }
             if let Some(other) = fed.get(&t) {
@@ -605,6 +767,7 @@ pub fn read(text: &str, bound: &Map<String, Value>, catalog: &dyn Catalog) -> Re
         let needs: &[&str] = match n.kind {
             Kind::Snapshot => &["in", "of"],
             Kind::Gate => &["in", "open"],
+            Kind::Agent if !n.settings.contains_key("prompt") => &["prompt"],
             _ => &[],
         };
         for want in needs {
@@ -615,7 +778,8 @@ pub fn read(text: &str, bound: &Map<String, Value>, catalog: &dyn Catalog) -> Re
         }
     }
     let limits = Limits { run: root.get("limits").and_then(|l| l.get("run-seconds")).and_then(Value::as_f64).filter(|s| *s > 0.0).map_or(Limits::default().run, Duration::from_secs_f64) };
-    if problems.is_empty() { Ok(Template { title, version, params, needs: root.get("needs").cloned().unwrap_or(Value::Null), nodes, wires, limits }) } else { Err(problems) }
+    let warnings = warn(&nodes, &wires, catalog);
+    if problems.is_empty() { Ok(Template { title, version, params, needs: root.get("needs").cloned().unwrap_or(Value::Null), nodes, wires, limits, warnings }) } else { Err(problems) }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -726,7 +890,58 @@ fn check_settings(n: &Node, catalog: &dyn Catalog) -> Vec<String> {
                 out.push(format!("node {id}: a map needs pick, template or value"));
             }
         }
+        Kind::Agent => {
+            let backend = n.text("backend").unwrap_or("claude-code");
+            if !BACKENDS.contains(&backend) {
+                out.push(format!("node {id}: backend should be one of {}", BACKENDS.join(", ")));
+            }
+            for key in ["turns"] {
+                if let Some(v) = n.settings.get(key)
+                    && v.as_u64().is_none_or(|t| t == 0)
+                {
+                    out.push(format!("node {id}: {key} should be a whole number above 0"));
+                }
+            }
+        }
+        Kind::Approval => {
+            if let Some(a) = n.settings.get("answers") {
+                let words: Vec<&str> = a.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                if words.is_empty() || a.as_array().is_some_and(|a| a.len() != words.len()) {
+                    out.push(format!("node {id}: answers should be a list of words, as [\"allow\", \"deny\"]"));
+                } else if let Some(bad) = words.iter().find(|w| !valid_id(w) || matches!(**w, "timeout" | "answer")) {
+                    out.push(format!("node {id}: “{bad}” can't be an answer: use letters, digits, - and _, and not timeout or answer"));
+                }
+            }
+            if let Some(f) = n.settings.get("fields") {
+                match f.as_object() {
+                    Some(m) => {
+                        for (k, t) in m {
+                            if t.as_str().is_none_or(|t| schema::parse_type(t.trim_end_matches('?')).is_err()) {
+                                out.push(format!("node {id}: field {k} should be a type, as \"text\" or \"text?\" for one that may be left empty"));
+                            }
+                        }
+                    }
+                    None => out.push(format!("node {id}: fields should be a table of name = type")),
+                }
+            }
+            if n.settings.contains_key("timeout") && n.seconds("timeout").is_none_or(|d| d.is_zero()) {
+                out.push(format!("node {id}: timeout should be a number of seconds above 0"));
+            }
+        }
+        Kind::Memory => {
+            if let Some(b) = n.settings.get("blocks")
+                && !b.as_object().is_some_and(|m| m.values().all(Value::is_string))
+            {
+                out.push(format!("node {id}: blocks should be a table of name = \"text\""));
+            }
+        }
         Kind::Manual | Kind::Merge | Kind::Hold | Kind::Snapshot | Kind::Gate => {}
+    }
+    if n.kind == Kind::Command
+        && let Some(ask) = n.text("ask")
+        && ask != "each time"
+    {
+        out.push(format!("node {id}: ask should be \"each time\", or left out"));
     }
     out
 }
@@ -772,6 +987,7 @@ mod tests {
             &json!([
                 { "name": "files.rename", "params": [{ "name": "path", "type": "path", "optional": false }, { "name": "name", "type": "text", "optional": false }], "result": null, "effect": "change" },
                 { "name": "calc.evaluate", "params": [{ "name": "expression", "type": "text", "optional": false }], "result": "number", "effect": "read" },
+                { "name": "mail.send", "params": [{ "name": "to", "type": "text", "optional": false }, { "name": "subject", "type": "text", "optional": false }, { "name": "body", "type": "text", "optional": true }], "result": null, "effect": "outward" },
             ]),
             &json!([{ "name": "recorder.screenshot-saved", "params": [{ "name": "path", "type": "image", "optional": false }, { "name": "bytes", "type": "integer", "optional": false }] }]),
         );
@@ -914,4 +1130,86 @@ shot = [0, 0]
         assert_eq!(tpl("at = \"25:00\""), ["node t: a timer needs every (seconds, 0.1 or more) or at (\"HH:MM\"), one of them"]);
         assert_eq!(tpl(""), ["node t: a timer needs every (seconds, 0.1 or more) or at (\"HH:MM\"), one of them"]);
     }
+
+    const AGENT: &str = r#"
+name = "Read a page"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "fetch"
+kind = "program"
+argv = ["cat", "page.html"]
+[[node]]
+id = "reader"
+kind = "agent"
+prompt = "Read this: {prompt}"
+[[node]]
+id = "send"
+kind = "command"
+command = "mail.send"
+[[node]]
+id = "notes"
+kind = "memory"
+[[wire]]
+from = "go.out"
+to = "fetch.trigger"
+[[wire]]
+from = "fetch.stdout"
+to = "reader.prompt"
+[[wire]]
+from = "send.tool"
+to = "reader.tools"
+[[wire]]
+from = "notes.memory"
+to = "reader.memory"
+"#;
+
+    #[test]
+    fn tools_and_memory_go_into_an_agents_slots() {
+        let t = read(AGENT, &Map::new(), &catalog()).unwrap();
+        let reader = t.nodes.iter().find(|n| n.id == "reader").unwrap();
+        let p = ports(reader, &catalog());
+        assert_eq!(p.input("tools").unwrap().flow, Flow::Slot);
+        assert_eq!(p.outs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["answer", "transcript", "stopped-why", "error"]);
+        // Many tools into one slot.
+        let two = AGENT.replace("to = \"reader.tools\"", "to = \"reader.tools\"\n[[wire]]\nfrom = \"fetch.tool\"\nto = \"reader.tools\"");
+        assert!(read(&two, &Map::new(), &catalog()).is_ok());
+        // A value can't go into a slot, nor a memory into tools.
+        assert!(problems(&AGENT.replace("from = \"send.tool\"", "from = \"fetch.stdout\"")).iter().any(|p| p.contains("only a command, a program or a memory goes into a slot")), "{:?}", problems(&AGENT.replace("from = \"send.tool\"", "from = \"fetch.stdout\"")));
+        assert!(problems(&AGENT.replace("from = \"notes.memory\"\nto = \"reader.memory\"", "from = \"notes.memory\"\nto = \"reader.tools\"")).iter().any(|p| p.contains("tools takes commands and programs")));
+        // An agent needs something to be asked.
+        assert!(problems(&AGENT.replace("prompt = \"Read this: {prompt}\"\n", "").replace("to = \"reader.prompt\"", "to = \"reader.attachments\"")).contains(&"reader.prompt is not wired".to_owned()));
+        assert!(problems(&AGENT.replace("kind = \"agent\"", "kind = \"agent\"\nbackend = \"gpt\"")).iter().any(|p| p.contains("backend should be one of claude-code, anthropic")));
+    }
+
+    #[test]
+    fn a_reader_agent_with_tools_that_act_is_warned_about() {
+        let t = read(AGENT, &Map::new(), &catalog()).unwrap();
+        let on_wire: Vec<&Warning> = t.warnings.iter().filter(|w| w.from.as_ref().is_some_and(|f| f.to_string() == "send.tool")).collect();
+        assert_eq!(on_wire.len(), 1, "{:?}", t.warnings);
+        assert!(on_wire[0].text.contains("reads what fetch gives") && on_wire[0].text.contains("Readers shouldn't act"), "{}", on_wire[0].text);
+        assert_eq!(on_wire[0].to.as_ref().unwrap().to_string(), "reader.tools");
+        assert!(t.warnings.iter().any(|w| w.node.as_deref() == Some("send") && w.text.contains("ask you each time")));
+        // A reader with read-only tools, fed by the person: no warning on its wire.
+        let calm = AGENT.replace("command = \"mail.send\"", "command = \"calc.evaluate\"");
+        assert!(read(&calm, &Map::new(), &catalog()).unwrap().warnings.is_empty());
+        // An approval before the outward command, or ask = "each time": it doesn't say it will ask.
+        let asks = AGENT.replace("command = \"mail.send\"", "command = \"mail.send\"\nask = \"each time\"");
+        assert!(!read(&asks, &Map::new(), &catalog()).unwrap().warnings.iter().any(|w| w.node.is_some()));
+        assert!(problems(&AGENT.replace("command = \"mail.send\"", "command = \"mail.send\"\nask = \"always\"")).iter().any(|p| p.contains("ask should be")));
+    }
+
+    #[test]
+    fn an_approval_has_an_output_per_answer_and_checks_its_form() {
+        let t = "[[node]]\nid = \"go\"\nkind = \"manual\"\n[[node]]\nid = \"ok\"\nkind = \"approval\"\nquestion = \"Go?\"\nanswers = [\"yes\", \"later\", \"no\"]\nfields = { note = \"text?\" }\n[[wire]]\nfrom = \"go.out\"\nto = \"ok.value\"\n";
+        let tpl = read(t, &Map::new(), &catalog()).unwrap();
+        let outs: Vec<String> = ports(&tpl.nodes[1], &catalog()).outs.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(outs, ["yes", "later", "no", "timeout", "answer"]);
+        assert!(problems(&t.replace("\"later\"", "\"timeout\"")).iter().any(|p| p.contains("can't be an answer")));
+        assert!(problems(&t.replace("\"text?\"", "\"textish\"")).iter().any(|p| p.contains("field note should be a type")));
+        let plain = read(&t.replace("answers = [\"yes\", \"later\", \"no\"]\n", ""), &Map::new(), &catalog()).unwrap();
+        assert_eq!(ports(&plain.nodes[1], &catalog()).outs[0].name, "allow");
+    }
+
 }
