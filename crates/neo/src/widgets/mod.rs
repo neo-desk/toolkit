@@ -11,6 +11,7 @@ mod highlight;
 mod icon;
 mod markdown;
 mod menu;
+mod node_graph;
 mod number;
 mod scrollable;
 mod segmented;
@@ -38,6 +39,7 @@ pub use armature::widgets::{column, fit_rect, label, mouse_area, picture, row, s
 pub use icon::{icon, Icon};
 pub use markdown::{markdown, Markdown};
 pub use menu::{popup_menu, MenuItem, PopupMenu};
+pub use node_graph::{node_graph, snap, GraphNode, GraphPort, GraphSelection, GraphView, GraphWire, NodeGraph, NodeState, PortAt, PortKind, GRID, ZOOM};
 pub use number::{number_field, reference_field, vector_field, vector_field_scrubbed, NumberField, AXES};
 pub use scrollable::{scrollable, Scrollable};
 pub use segmented::{segmented, Segmented};
