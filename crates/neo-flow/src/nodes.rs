@@ -50,8 +50,9 @@ pub fn pure(node: &Node, inputs: &Inputs, state: Option<&V>) -> (Outputs, Option
             } else if let Some(t) = node.text("template") {
                 i.derive(Value::String(fill(t, &i.data)))
             } else {
-                // A constant: what the template's writer typed.
-                V::trusted(node.settings.get("value").cloned().unwrap_or(Value::Null))
+                // A constant: what the template's writer typed, given in
+                // this firing (with its yes, if it had one).
+                V { yes: i.yes.clone(), ..V::trusted(node.settings.get("value").cloned().unwrap_or(Value::Null)) }
             };
             (one("out", out), None)
         }
@@ -76,8 +77,9 @@ pub fn pure(node: &Node, inputs: &Inputs, state: Option<&V>) -> (Outputs, Option
             let before = state.cloned().unwrap_or_else(init);
             let item = node.text("field").and_then(|f| pick(&i.data, f)).cloned().unwrap_or_else(|| i.data.clone());
             let after = match op {
-                "count" => before.derive(json!(before.data.as_i64().unwrap_or(0) + 1)),
-                "sum" => V { data: json!(before.data.as_f64().unwrap_or(0.0) + item.as_f64().unwrap_or(0.0)), trust: trust_of([&before, &i]) },
+                // How many came says something of what came.
+                "count" => V::with_trust(json!(before.data.as_i64().unwrap_or(0) + 1), trust_of([&before, &i])),
+                "sum" => V::with_trust(json!(before.data.as_f64().unwrap_or(0.0) + item.as_f64().unwrap_or(0.0)), trust_of([&before, &i])),
                 "collect" => {
                     let mut items = before.data.as_array().cloned().unwrap_or_default();
                     items.push(item);
@@ -86,20 +88,22 @@ pub fn pure(node: &Node, inputs: &Inputs, state: Option<&V>) -> (Outputs, Option
                         let cut = items.len().saturating_sub(keep);
                         items.drain(..cut);
                     }
-                    V { data: Value::Array(items), trust: trust_of([&before, &i]) }
+                    V::with_trust(Value::Array(items), trust_of([&before, &i]))
                 }
                 _ => i.derive(item),
             };
+            // What a behavior keeps carries no yes: one yes covers one firing.
+            let after = after.kept();
             (Outputs::from([("value".to_owned(), after.clone()), ("changed".to_owned(), after.clone())]), Some(after))
         }
         Kind::Hold => {
-            let i = input();
+            let i = input().kept();
             (one("value", i.clone()), Some(i))
         }
         Kind::Snapshot => {
             let i = input();
             let of = inputs.get("of").cloned().unwrap_or_else(|| V::trusted(node.settings.get("init").cloned().unwrap_or(Value::Null)));
-            let out = if node.settings.get("both").and_then(Value::as_bool) == Some(true) { V { data: json!({ "event": i.data, "value": of.data }), trust: trust_of([&i, &of]) } } else { of };
+            let out = if node.settings.get("both").and_then(Value::as_bool) == Some(true) { V::with_trust(json!({ "event": i.data, "value": of.data }), trust_of([&i, &of])) } else { of.kept() };
             (one("out", out), None)
         }
         Kind::Gate => {
@@ -450,6 +454,15 @@ mod tests {
         assert_eq!(s.unwrap(), V::untrusted(json!([2, "x"]), "mail"));
         let (out, s) = pure(&node(Kind::Hold, json!({})), &ins(&[("in", one.clone())]), None);
         assert_eq!((out["value"].clone(), s), (one.clone(), Some(one)));
+        // A count of what anyone could have sent is theirs too.
+        let (out, _) = pure(&node(Kind::Fold, json!({})), &ins(&[("in", V::untrusted(json!(1), "mail"))]), None);
+        assert_eq!(out["value"].trust, crate::value::Trust::Untrusted("mail".into()));
+        // A yes is not kept by a behavior.
+        let approved = V { yes: Some(crate::value::Yes { approval: "f/1/ok/0".into(), run: 1 }), ..V::trusted(json!("x")) };
+        let (out, s) = pure(&node(Kind::Hold, json!({})), &ins(&[("in", approved.clone())]), None);
+        assert!(out["value"].yes.is_none() && s.unwrap().yes.is_none());
+        let (out, _) = pure(&node(Kind::Map, json!({ "value": 3 })), &ins(&[("in", approved.clone())]), None);
+        assert_eq!(out["out"].yes, approved.yes, "a constant given by the firing a yes started keeps it");
     }
 
     #[test]

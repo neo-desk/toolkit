@@ -2564,6 +2564,7 @@ version = "0.1.9"
 dependencies = [
  "anthropic",
  "chrono",
+ "getrandom 0.3.4",
  "keyring",
  "neo-desktop",
  "rusqlite",
@@ -2572,6 +2573,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml_edit 0.22.27",
+ "url",
  "windows-sys 0.61.2",
 ]
 

@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use neo_desktop::control::schema::Effect;
+use neo_desktop::control::schema::{Effect, Param, Type};
 use serde_json::{Value, json};
 
 use crate::graph::{Catalog, Kind, Template, effect_of};
@@ -66,6 +66,86 @@ impl Budget {
 /// `sh -c "cat x"`: a command line as a person reads it.
 pub fn command_line(argv: &[String]) -> String {
     argv.iter().map(|a| if a.is_empty() || a.contains(char::is_whitespace) || a.contains('"') { format!("\"{}\"", a.replace('"', "\\\"")) } else { a.clone() }).collect::<Vec<_>>().join(" ")
+}
+
+/// A program's need: its command line as written, and, when its `args`
+/// input is wired, that the flow adds arguments to it as it runs.
+pub fn program_key(node: &crate::graph::Node, args_wired: bool) -> String {
+    format!("program:{}{}", command_line(&argv_of(node)), if args_wired { " +args" } else { "" })
+}
+
+fn program_words(key: &str) -> String {
+    match key.strip_suffix(" +args") {
+        Some(line) => format!("Run the program `{line}` with more arguments that the flow adds as it runs, which can do anything you can"),
+        None => format!("Run the program `{key}`, which can do anything you can"),
+    }
+}
+
+/// Names of text arguments that hold a file's path.
+pub const PATH_NAMES: [&str; 9] = ["path", "paths", "file", "files", "folder", "dir", "directory", "dest", "destination"];
+/// Names of text arguments that hold a web address.
+pub const URL_NAMES: [&str; 7] = ["url", "urls", "link", "href", "uri", "webhook", "endpoint"];
+
+/// A file or a site a value reaches.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    File(String),
+    Site(String),
+}
+
+fn looks_like_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.starts_with('/') || s == "~" || s.starts_with("~/") || s.starts_with("./") || s.starts_with("../") || s.starts_with("\\\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+}
+
+/// Every file and site in `v`, an argument called `name` of type `ty` (or
+/// of a type not known): by its type, inside lists and records too; by its
+/// name for text; and, for a value of no known type, anything that looks
+/// like a path or a web address.
+pub fn places(ty: Option<&Type>, name: &str, v: &Value, out: &mut Vec<Place>) {
+    match (ty, v) {
+        (_, Value::Null) => {}
+        (Some(Type::Path | Type::File | Type::Image), Value::String(s)) => out.push(Place::File(s.clone())),
+        (Some(Type::Url), Value::String(s)) => out.push(Place::Site(s.clone())),
+        (Some(Type::List(t)), Value::Array(items)) => items.iter().for_each(|i| places(Some(t), name, i, out)),
+        (Some(Type::Record(ps)), Value::Object(m)) => {
+            for (k, f) in m {
+                places(ps.iter().find(|p| &p.name == k).map(|p| &p.ty), k, f, out);
+            }
+        }
+        (Some(Type::Text), Value::String(s)) if PATH_NAMES.contains(&name) => out.push(Place::File(s.clone())),
+        (Some(Type::Text), Value::String(s)) if URL_NAMES.contains(&name) => out.push(Place::Site(s.clone())),
+        (None | Some(Type::Any | Type::Json), Value::String(s)) => {
+            if s.contains("://") || URL_NAMES.contains(&name) {
+                out.push(Place::Site(s.clone()));
+            } else if looks_like_path(s) || PATH_NAMES.contains(&name) {
+                out.push(Place::File(s.clone()));
+            }
+        }
+        (None | Some(Type::Any | Type::Json), Value::Array(items)) => items.iter().for_each(|i| places(None, name, i, out)),
+        (None | Some(Type::Any | Type::Json), Value::Object(m)) => m.iter().for_each(|(k, f)| places(None, k, f, out)),
+        _ => {}
+    }
+}
+
+/// Whether a command with these arguments (none known: any) can be given
+/// files, and sites.
+pub fn touches(params: Option<&[Param]>) -> (bool, bool) {
+    fn ty(t: &Type, name: &str) -> (bool, bool) {
+        match t {
+            Type::Path | Type::File | Type::Image => (true, false),
+            Type::Url => (false, true),
+            Type::Any | Type::Json => (true, true),
+            Type::Text => (PATH_NAMES.contains(&name), URL_NAMES.contains(&name)),
+            Type::List(t) => ty(t, name),
+            Type::Record(ps) => ps.iter().map(|p| ty(&p.ty, &p.name)).fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1)),
+            _ => (false, false),
+        }
+    }
+    match params {
+        None => (true, true),
+        Some(ps) => ps.iter().map(|p| ty(&p.ty, &p.name)).fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1)),
+    }
 }
 
 pub fn argv_of(node: &crate::graph::Node) -> Vec<String> {
@@ -125,10 +205,14 @@ pub fn needs(tpl: &Template, catalog: &dyn Catalog) -> Vec<Need> {
         let effect = if c.contains('*') { None } else { catalog.command(&c).and_then(|s| s.effect) };
         add(format!("command:{c}"), if c.contains('*') { format!("Run any of the commands {c}; those that reach other people wait for your yes each time") } else { command_words(&c, effect) });
     }
+    let (mut files, mut sites) = (false, false);
     for n in &tpl.nodes {
         match n.kind {
             Kind::Command => {
                 let c = n.text("command").unwrap_or_default();
+                let (f, w) = touches(catalog.command(c).and_then(|s| s.params).as_deref());
+                files |= f;
+                sites |= w;
                 if !strings(declared.get("commands")).iter().any(|p| neo_desktop::control::glob::matches(p, c)) {
                     add(format!("command:{c}"), command_words(c, effect_of(n, catalog)));
                 }
@@ -142,8 +226,9 @@ pub fn needs(tpl: &Template, catalog: &dyn Catalog) -> Vec<Need> {
                 add(format!("setting:{a}.{s}"), format!("Read {a}'s setting {s}"));
             }
             Kind::Program => {
-                let line = command_line(&argv_of(n));
-                add(format!("program:{line}"), format!("Run the program `{line}`, which can do anything you can"));
+                let wired = tpl.wires.iter().any(|w| w.to.iter().any(|t| t.node == n.id && t.port == "args"));
+                let key = program_key(n, wired);
+                add(key.clone(), program_words(&key["program:".len()..]));
             }
             Kind::Agent => {
                 let key = model_key(n);
@@ -163,15 +248,23 @@ pub fn needs(tpl: &Template, catalog: &dyn Catalog) -> Vec<Need> {
             let argv = strings(Some(p));
             if !argv.is_empty() {
                 let line = command_line(&argv);
-                add(format!("program:{line}"), format!("Run the program `{line}`, which can do anything you can"));
+                add(format!("program:{line}"), program_words(&line));
             }
         }
     }
-    for f in strings(declared.get("folders")) {
+    let folders = strings(declared.get("folders"));
+    for f in &folders {
         add(format!("folder:{f}"), format!("Use files in {f}, and no other folder"));
     }
-    for h in strings(declared.get("hosts")) {
+    if folders.is_empty() && files {
+        add("folder:*".into(), "Use any file on this computer: the flow names no folders to keep to".into());
+    }
+    let hosts = strings(declared.get("hosts"));
+    for h in &hosts {
         add(format!("host:{h}"), format!("Reach {h}, and no other site"));
+    }
+    if hosts.is_empty() && sites {
+        add("host:*".into(), "Reach any site: the flow names no sites to keep to".into());
     }
     for m in strings(declared.get("models")) {
         add(format!("model:{m}"), model_words(&m));
@@ -223,14 +316,29 @@ impl Grant {
         self.granted.iter().filter_map(|g| g.strip_prefix("command:")).any(|p| p == command || (p.contains('*') && neo_desktop::control::glob::matches(p, command)))
     }
 
-    /// The folders granted; none means the flow named none, and paths are
-    /// not limited.
+    /// The folders granted, `*` for any.
     pub fn folders(&self) -> Vec<String> {
         self.granted.iter().filter_map(|g| g.strip_prefix("folder:")).map(str::to_owned).collect()
     }
 
+    /// The sites granted, `*` for any.
     pub fn hosts(&self) -> Vec<String> {
         self.granted.iter().filter_map(|g| g.strip_prefix("host:")).map(str::to_owned).collect()
+    }
+
+    /// Whether `place` is within what was granted: a file in a folder
+    /// granted, a site granted, or anything where `*` was.
+    pub fn allows(&self, place: &Place) -> bool {
+        match place {
+            Place::File(p) => {
+                let f = self.folders();
+                f.iter().any(|f| f == "*") || inside(p, &f)
+            }
+            Place::Site(u) => {
+                let h = self.hosts();
+                h.iter().any(|h| h == "*") || on_host(u, &h)
+            }
+        }
     }
 }
 
@@ -247,18 +355,48 @@ pub fn needs_json(flow: &str, needs: &[Need], grant: Option<&Grant>) -> Value {
     })
 }
 
-/// Whether `path` is inside one of `folders` (`~/` is the home folder).
+/// Whether `path` is inside one of `folders` (`~/` is the home folder),
+/// with links followed as far as the path exists. A relative path is
+/// inside none, as where it leads depends on who reads it.
 pub fn inside(path: &str, folders: &[String]) -> bool {
     let expand = |p: &str| match p.strip_prefix("~/") {
         Some(rest) => neo_desktop::fs::home_dir().join(rest),
         None if p == "~" => neo_desktop::fs::home_dir(),
         None => std::path::PathBuf::from(p),
     };
-    let p = normalise(&expand(path));
-    folders.iter().any(|f| p.starts_with(normalise(&expand(f))))
+    let p = expand(path);
+    if !p.is_absolute() {
+        return false;
+    }
+    let p = resolve(&p);
+    folders.iter().filter(|f| *f != "*").any(|f| p.starts_with(resolve(&expand(f))))
 }
 
-/// `a/./b/../c` as `a/c`, without touching the disk (the path may not exist yet).
+/// `a/./b/../c` as `a/c`, with the longest part of it that exists
+/// resolved on the disk (links followed), and the rest as written.
+fn resolve(p: &Path) -> std::path::PathBuf {
+    let p = normalise(p);
+    let mut existing = p.clone();
+    let mut rest = vec![];
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&existing) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (existing.file_name().map(std::ffi::OsStr::to_owned), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => return p,
+        }
+    }
+}
+
+/// `a/./b/../c` as `a/c`, without touching the disk.
 fn normalise(p: &Path) -> std::path::PathBuf {
     let mut out = std::path::PathBuf::new();
     for c in p.components() {
@@ -273,17 +411,23 @@ fn normalise(p: &Path) -> std::path::PathBuf {
     out
 }
 
-/// The host of a URL: `example.com` from `https://example.com:8080/a`.
+/// The host of a web address, as a browser reads it (WHATWG): only
+/// `http` and `https`, and none for an address with a backslash, a user
+/// name or password, or spaces, which parsers read differently.
 pub fn host_of(url: &str) -> Option<String> {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
-    let host = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    if url.contains('\\') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let u = url::Url::parse(url).ok()?;
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()).filter(|h| !h.is_empty())
 }
 
 /// Whether `url` is on one of `hosts`, or a subdomain of one.
 pub fn on_host(url: &str, hosts: &[String]) -> bool {
-    host_of(url).is_some_and(|h| hosts.iter().any(|g| h == *g || h.ends_with(&format!(".{g}"))))
+    host_of(url).is_some_and(|h| hosts.iter().map(|g| g.to_ascii_lowercase()).any(|g| h == g || h.ends_with(&format!(".{g}"))))
 }
 
 /// Makes a grant of `keys` (all needs if none), by `by`.
@@ -392,7 +536,9 @@ to = "reader.tools"
         assert!(inside("~/Mail/x/../y", &folders));
         assert!(!inside("~/Mail/../.ssh/id", &folders));
         assert!(!inside("/etc/passwd", &folders));
-        assert_eq!(host_of("https://user@Example.com:8080/a?b").as_deref(), Some("example.com"));
+        assert_eq!(host_of("https://Example.com:8080/a?b").as_deref(), Some("example.com"));
+        assert_eq!(host_of("https://user@example.com/"), None, "a user name reads differently in different parsers");
+        assert!(!inside("Mail/a.txt", &folders), "a relative path is inside nothing");
         assert!(on_host("https://api.example.com/x", &["example.com".to_owned()]));
         assert!(!on_host("https://example.com.evil.test/", &["example.com".to_owned()]));
     }

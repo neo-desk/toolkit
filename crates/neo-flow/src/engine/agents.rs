@@ -11,7 +11,7 @@ use neo_desktop::control::schema;
 use serde_json::{Map, Value, json};
 
 use super::{Engine, Input, Task};
-use crate::agent::{AgentCall, Limits, Meter, ToolHost, ToolResult, ToolSpec, tool_name};
+use crate::agent::{AgentCall, Limits, Meter, Step, ToolHost, ToolResult, ToolSpec, tool_name};
 use crate::graph::{self, Kind, Node};
 use crate::log::Outputs;
 use crate::value::{Trust, V, fill, trust_of};
@@ -94,8 +94,10 @@ impl Engine {
                 Kind::Command => {
                     let c = n.text("command").unwrap_or_default();
                     let sch = inst.catalog.commands.get(c);
+                    // What the flow fixed is left out: the model can't change it.
+                    let fixed: Vec<&String> = n.settings.get("args").and_then(Value::as_object).map(|m| m.keys().collect()).unwrap_or_default();
                     let input = match sch.and_then(|s| s.params.as_deref()) {
-                        Some(ps) => schema::object_schema(ps),
+                        Some(ps) => schema::object_schema(&ps.iter().filter(|p| !fixed.contains(&&p.name)).cloned().collect::<Vec<_>>()),
                         None => json!({ "type": "object", "additionalProperties": true }),
                     };
                     let effect = graph::effect_of(n, &inst.catalog);
@@ -108,9 +110,17 @@ impl Engine {
                 }
                 _ => continue,
             };
+            // Each name once, the memory's own too, within 64 characters.
+            let taken = |name: &str, out: &[(ToolSpec, String)]| name == MEMORY_TOOL || out.iter().any(|(t, _)| t.name == name);
             let mut name = tool_name(&base);
-            if out.iter().any(|(t, _)| t.name == name) {
+            if taken(&name, &out) {
                 name = tool_name(&format!("{base}_{id}"));
+            }
+            let mut k = 2;
+            while taken(&name, &out) {
+                let tail = format!("_{k}");
+                name = format!("{}{tail}", tool_name(&base).chars().take(64 - tail.len()).collect::<String>());
+                k += 1;
             }
             out.push((ToolSpec { name, description: spec.0, input_schema: spec.1 }, id.clone()));
         }
@@ -185,6 +195,11 @@ impl Engine {
             let _ = self.tx.send(Input::StopRun { instance: instance.to_owned(), run: task.run, why: format!("{}: {why}", node.id) });
             return self.refuse(instance, node, task, why);
         }
+        // Nothing of a secret in what the model reads.
+        let hidden_now = inst.log.hidden();
+        let prompt = crate::secrets::scrub(&prompt, &hidden_now);
+        let system = crate::secrets::scrub(&system, &hidden_now);
+        let attachments = attachments.iter().map(|a| crate::secrets::scrub_json(a, &hidden_now)).collect();
         let scratch = self.cfg.data.join(instance).join("scratch").join(format!("{}-{}-{}", task.run, node.id, task.n));
         let call = AgentCall { model: node.text("model").map(str::to_owned), system, prompt, attachments, secret, limits, tool_timeout: TOOL_WAIT, scratch: scratch.clone() };
         let hidden = inst.log.hidden();
@@ -198,13 +213,21 @@ impl Engine {
             let Some(place) = models.enter(&backend_name, &task.cancel) else { return };
             let mut meter = Meter::new(call.limits);
             let mut transcript = vec![];
+            // Charged as it goes, so that agents side by side share the
+            // budget and a crash loses little of what was spent.
+            let mut charged = (0u64, 0.0f64, 0u64);
             let outcome = backend.run(&call, host.clone(), &mut |s| {
                 transcript.push(s.to_json());
-                meter.add(&s)
+                let r = meter.add(&s);
+                if matches!(s, Step::Turn { .. } | Step::Cost(_)) {
+                    let now = (meter.tokens, meter.dollars, meter.turns);
+                    let _ = tx.send(Input::Usage { instance: instance.clone(), run: task.run, node: id.clone(), n: task.n, tokens: now.0 - charged.0, dollars: (now.1 - charged.1).max(0.0), turns: now.2 - charged.2 });
+                    charged = now;
+                }
+                r
             }, &task.cancel);
             drop(place);
             let _ = std::fs::remove_dir_all(&scratch);
-            let _ = tx.send(Input::Usage { instance: instance.clone(), run: task.run, node: id.clone(), n: task.n, tokens: meter.tokens, dollars: meter.dollars, turns: meter.turns });
             if task.cancel.load(Ordering::SeqCst) {
                 return;
             }
@@ -215,7 +238,7 @@ impl Engine {
             }
             let trust = host.trust.lock().map(|t| t.clone()).unwrap_or(Trust::Untrusted(from.clone()));
             // What the agent says is as trusted as what it saw, and no more.
-            let said = |v: Value| V { data: v, trust: match &trust { Trust::Trusted => Trust::Trusted, Trust::Untrusted(src) => Trust::Untrusted(format!("{from}, which read {src}")) } };
+            let said = |v: Value| V::with_trust(v, match &trust { Trust::Trusted => Trust::Trusted, Trust::Untrusted(src) => Trust::Untrusted(format!("{from}, which read {src}")) });
             let mut out = Outputs::new();
             out.insert("transcript".into(), said(crate::secrets::scrub_json(&Value::Array(transcript), &hidden)));
             out.insert("stopped-why".into(), V::trusted(json!(outcome.stopped_why)));
@@ -223,7 +246,7 @@ impl Engine {
                 out.insert("answer".into(), said(json!(crate::secrets::scrub(&a, &hidden))));
             }
             if let Some(e) = outcome.error {
-                out.insert("error".into(), V::trusted(json!(crate::secrets::scrub(&e, &hidden))));
+                out.insert("error".into(), said(json!(crate::secrets::scrub(&e, &hidden))));
             }
             let _ = tx.send(Input::Done { instance, run: task.run, node: id, n: task.n, outputs: out });
         });
@@ -244,15 +267,15 @@ impl Engine {
             return;
         }
         if tool == MEMORY_TOOL {
-            let (block, text) = (args["block"].as_str().unwrap_or_default().to_owned(), args["text"].as_str().unwrap_or_default().to_owned());
+            let (block, text) = (args["block"].as_str().unwrap_or_default().to_owned(), crate::secrets::scrub(args["text"].as_str().unwrap_or_default(), &inst.log.hidden()));
             let Some(mem) = inst.memories.get(agent).into_iter().flatten().find(|m| inst.memory.contains_key(&((*m).clone(), block.clone()))).cloned() else {
                 let _ = reply.send(ToolResult::error(format!("there is no block {block}")));
                 return;
             };
-            let v = V { data: json!(text), trust: match trust {
+            let v = V::with_trust(json!(text), match trust {
                 Trust::Trusted => Trust::Trusted,
                 Trust::Untrusted(_) => Trust::Untrusted(format!("agent {agent}")),
-            } };
+            });
             let _ = inst.log.save_state(&mem, &format!("block:{block}"), &v);
             inst.memory.insert((mem, block.clone()), v);
             let _ = reply.send(ToolResult::ok(format!("{block} is kept")));
@@ -261,6 +284,14 @@ impl Engine {
         let Some(node) = inst.nodes.get(&node_id).cloned() else { return };
         let Some(r) = inst.runs.get_mut(&run) else { return };
         let n = super::next_n(r, &node_id);
+        // What the flow fixed is not the model's to change.
+        let fixed: Vec<String> = node.settings.get("args").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        if let Some(k) = args.as_object().and_then(|a| a.keys().find(|k| fixed.contains(k))) {
+            let _ = reply.send(ToolResult::error(format!("{k} is set by the flow, and can't be given")));
+            return;
+        }
+        // Nothing of a secret in what it gives, from here on.
+        let args = crate::secrets::scrub_json(&args, &inst.log.hidden());
         // What the agent gave, as trusted as what it had seen.
         let arg_trust = match &trust {
             Trust::Trusted => Trust::Trusted,
@@ -270,25 +301,31 @@ impl Engine {
         match node.kind {
             Kind::Command => {
                 for (k, v) in args.as_object().into_iter().flatten() {
-                    inputs.insert(k.clone(), V { data: v.clone(), trust: arg_trust.clone() });
+                    inputs.insert(k.clone(), V::with_trust(v.clone(), arg_trust.clone()));
                 }
             }
             _ => {
                 if let Some(si) = args.get("stdin") {
-                    inputs.insert("stdin".into(), V { data: si.clone(), trust: arg_trust.clone() });
+                    inputs.insert("stdin".into(), V::with_trust(si.clone(), arg_trust.clone()));
                 }
             }
         }
-        // Done before, by a run played again: its answer, not a second call.
-        if let Ok(Some(t)) = inst.log.task(run, &node_id, n)
-            && (t.state == "done" || t.state == "failed")
-        {
-            let _ = reply.send(tool_result(&t.result.unwrap_or_default(), &inst.log.hidden()));
-            return;
+        // Done before, by a run played again: its answer, not a second call,
+        // if it was given just what it is given now. Under way when the
+        // runtime stopped: it may have been done, so an outward one asks.
+        let mut restarted = false;
+        if let Ok(Some(t)) = inst.log.task(run, &node_id, n) {
+            let same = inst.log.task_inputs(run, &node_id, n).ok().flatten() == Some(inst.log.cleaned(super::inputs_json(&inputs).to_string()));
+            if same && (t.state == "done" || t.state == "failed") {
+                let _ = reply.send(tool_result(&t.result.unwrap_or_default(), &inst.log.hidden()));
+                return;
+            }
+            restarted = same && t.state == "started" && graph::effect_of(&node, &inst.catalog) == Some(schema::Effect::Outward);
         }
         r.outstanding += 1;
         let mut task = Task::new(run, n, inputs, 1);
         task.reply = Some(reply);
+        task.restarted = restarted;
         // The Approval node that guards it, if any, asks about this very call.
         let guard = inst.feeds.iter().filter(|(to, _)| to.node == node_id).find_map(|(_, from)| inst.nodes.get(&from.node).filter(|g| g.kind == Kind::Approval)).cloned();
         if let Some(g) = guard {

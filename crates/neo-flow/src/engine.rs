@@ -79,12 +79,17 @@ pub enum Request {
     Palette,
     /// Every question waiting for a person.
     Approvals,
-    /// A person's answer to one.
+    /// The same, with each question's key, which an answer must carry:
+    /// only for the people's own apps, never for a flow's programs.
+    ApprovalsWithKeys,
+    /// A person's answer to one. The socket always gives the question's
+    /// `key`; none is only for callers within the runtime's own program.
     Answer {
         id: String,
         answer: String,
         fields: Map<String, Value>,
         by: Option<String>,
+        key: Option<String>,
     },
     /// What a flow needs, in plain words, and what it was granted.
     Needs {
@@ -211,11 +216,14 @@ struct Task {
     approved: bool,
     /// Whether it is waiting for a person rather than running.
     asking: bool,
+    /// Whether a runtime that stopped had started it: an outward one may
+    /// have been done already, so it asks again.
+    restarted: bool,
 }
 
 impl Task {
     fn new(run: i64, n: u32, inputs: Inputs, attempt: i64) -> Self {
-        Self { run, n, inputs, attempt, cancel: Arc::new(AtomicBool::new(false)), reply: None, approved: false, asking: false }
+        Self { run, n, inputs, attempt, cancel: Arc::new(AtomicBool::new(false)), reply: None, approved: false, asking: false, restarted: false }
     }
 }
 
@@ -314,6 +322,9 @@ pub struct Engine {
     commits: Vec<(String, PortRef, V)>,
     /// Questions waiting for a person, by id.
     pending: BTreeMap<String, Pending>,
+    /// Yeses used: instance, approval and the node they let run, so that
+    /// one yes lets each node go once.
+    used: std::collections::HashSet<(String, String, String)>,
 }
 
 /// A run may fire its nodes this many times; more is taken to be a loop.
@@ -322,7 +333,7 @@ const MOST_FIRINGS: u32 = 10_000;
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         let (tx, rx) = channel();
-        Self { cfg, tx, rx, instances: BTreeMap::new(), timers: BinaryHeap::new(), jobs: HashMap::new(), next_id: 1, queue: VecDeque::new(), commits: vec![], pending: BTreeMap::new() }
+        Self { cfg, tx, rx, instances: BTreeMap::new(), timers: BinaryHeap::new(), jobs: HashMap::new(), next_id: 1, queue: VecDeque::new(), commits: vec![], pending: BTreeMap::new(), used: std::collections::HashSet::new() }
     }
 
     /// What threads send to the runtime with.
@@ -394,11 +405,7 @@ impl Engine {
             Input::Done { instance, run, node, n, outputs } => self.done(&instance, run, &node, n, outputs),
             Input::Ask(req, answer) => answer(self.ask(req)),
             Input::ToolCall { instance, run, agent, tool, args, trust, reply } => self.tool_call(&instance, run, &agent, &tool, args, trust, reply),
-            Input::Usage { instance, run, node, n, tokens, dollars, turns } => {
-                if let Some(i) = self.instances.get(&instance) {
-                    let _ = i.log.add_usage(run, &node, n, tokens, dollars, turns);
-                }
-            }
+            Input::Usage { instance, run, node, n, tokens, dollars, turns } => self.usage(&instance, run, &node, n, tokens, dollars, turns),
             Input::StopRun { instance, run, why } => self.stop_run(&instance, run, &why),
             Input::Quit => {}
         }
@@ -416,19 +423,8 @@ impl Engine {
                 self.status(&name)
             }
             Request::Disable { name } => {
-                let ids: Vec<i64> = self.instances.get(&name).map(|i| i.runs.keys().copied().collect()).unwrap_or_default();
-                for id in ids {
-                    self.drop_questions(&name, id);
-                }
-                let Some(mut inst) = self.instances.remove(&name) else { return Err(format!("{name} is not enabled")) };
-                inst.alive.store(false, Ordering::SeqCst);
-                for runs in inst.busy.values() {
-                    for t in runs {
-                        t.cancel.store(true, Ordering::SeqCst);
-                    }
-                }
-                for (id, _) in std::mem::take(&mut inst.runs) {
-                    let _ = inst.log.end_run(id, "stopped", Some("the flow was turned off"));
+                if !self.turn_off(&name, "the flow was turned off") {
+                    return Err(format!("{name} is not enabled"));
                 }
                 let _ = std::fs::remove_file(self.cfg.data.join(&name).join("enabled"));
                 Ok(json!({ "flow": name, "enabled": false }))
@@ -469,8 +465,9 @@ impl Engine {
                 Ok(json!({ "stopped": stopped }))
             }
             Request::Status { name } => self.status(&name),
-            Request::Approvals => Ok(Value::Array(self.pending.values().map(|p| self.approval_json(p)).collect())),
-            Request::Answer { id, answer, fields, by } => self.answer(&id, &answer, fields, by),
+            Request::Approvals => Ok(Value::Array(self.pending.values().map(|p| self.approval_json(p, false)).collect())),
+            Request::ApprovalsWithKeys => Ok(Value::Array(self.pending.values().map(|p| self.approval_json(p, true)).collect())),
+            Request::Answer { id, answer, fields, by, key } => self.answer(&id, &answer, fields, by, key),
             Request::Needs { name } => {
                 let inst = self.instances.get(&name).ok_or_else(|| format!("{name} is not enabled"))?;
                 Ok(grants::needs_json(&name, &inst.needs, inst.grant.as_ref()))
@@ -542,6 +539,34 @@ impl Engine {
         Ok(json!({ "flow": name, "title": inst.tpl.title, "enabled": true, "going": inst.runs.keys().collect::<Vec<_>>(), "tasks": busy, "waiting": waiting, "runs": runs, "needs_grant": inst.ungranted(), "approvals": approvals, "warnings": inst.tpl.warnings.iter().map(graph::Warning::to_json).collect::<Vec<_>>() }))
     }
 
+    /// Stops everything an instance is doing and takes it out: its
+    /// questions, its tasks (programs with what they started, agents with
+    /// theirs) and its runs, which end as stopped. Says whether it was on.
+    fn turn_off(&mut self, name: &str, why: &str) -> bool {
+        let ids: Vec<i64> = self.instances.get(name).map(|i| i.runs.keys().copied().collect()).unwrap_or_default();
+        for id in ids {
+            self.drop_questions(name, id);
+        }
+        let Some(mut inst) = self.instances.remove(name) else { return false };
+        inst.alive.store(false, Ordering::SeqCst);
+        for runs in inst.busy.values() {
+            for t in runs {
+                t.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        for (node, runs) in &inst.busy {
+            for t in runs {
+                let _ = inst.log.task_ended(t.run, node, t.n, "cancelled", None);
+            }
+        }
+        for (id, _) in std::mem::take(&mut inst.runs) {
+            let _ = inst.log.end_run(id, "stopped", Some(why));
+            (self.cfg.emit)("run-ended", json!({ "flow": name, "run": id, "state": "stopped", "reason": why }));
+        }
+        self.used.retain(|(i, _, _)| i != name);
+        true
+    }
+
     /// Reads the flow's template, starts watching what starts it, and
     /// resumes its runs.
     fn enable(&mut self, name: &str, params: &Map<String, Value>) -> Result<(), String> {
@@ -552,9 +577,9 @@ impl Engine {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let schemas = self.cfg.apps.schemas();
         let tpl = graph::read(&text, params, &schemas).map_err(|p| format!("{} has mistakes:\n{}", path.display(), p.join("\n")))?;
-        if let Some(old) = self.instances.remove(name) {
-            old.alive.store(false, Ordering::SeqCst);
-        }
+        // On again, as after an edit: what it was doing stops first, so
+        // that nothing it started is left where no stop can reach it.
+        self.turn_off(name, "the flow was turned on again");
         let log = Log::open(&self.cfg.data.join(name).join("runs.sqlite"))?;
         let needs = grants::needs(&tpl, &schemas);
         let grant = Grant::load(&self.cfg.data.join(name));
@@ -671,7 +696,20 @@ impl Engine {
     }
 
     fn start_sources(&mut self, inst: &Instance) {
+        let granted = |key: String| inst.grant.as_ref().is_some_and(|g| g.has(&key));
         for n in &inst.tpl.nodes {
+            // An app's event or setting is heard only if it was granted.
+            let key = match n.kind {
+                Kind::Event => Some(format!("event:{}", n.text("event").unwrap_or_default())),
+                Kind::Setting => Some(format!("setting:{}.{}", n.text("app").unwrap_or_default(), n.text("setting").unwrap_or_default())),
+                _ => None,
+            };
+            if let Some(key) = key
+                && !granted(key.clone())
+            {
+                (self.cfg.emit)("problem", json!({ "flow": inst.name, "error": format!("{} was not granted {key}, so {} does not listen", inst.name, n.id) }));
+                continue;
+            }
             match n.kind {
                 Kind::Timer => {
                     let due = next_tick(n);
@@ -782,6 +820,31 @@ impl Engine {
             self.stop_run(&name, id, &format!("it went on longer than {} seconds", limit.as_secs_f32()));
         }
         self.time_out();
+    }
+
+    /// What an agent used, as it goes: kept for the flow's budget, and the
+    /// run stopped as soon as its budget, or the day's, is used up, though
+    /// several agents spend from it at once.
+    #[allow(clippy::too_many_arguments)]
+    fn usage(&mut self, instance: &str, run: i64, node: &str, n: u32, tokens: u64, dollars: f64, turns: u64) {
+        let Some(i) = self.instances.get(instance) else { return };
+        let _ = i.log.add_usage(run, node, n, tokens, dollars, turns);
+        if !i.runs.contains_key(&run) {
+            return;
+        }
+        let b = i.budget;
+        let (run_tokens, run_dollars, run_turns) = i.log.run_usage(run).unwrap_or((0, 0.0, 0));
+        let (day_tokens, day_dollars) = i.log.day_usage().unwrap_or((0, 0.0));
+        let over = if day_tokens > b.tokens_per_day || day_dollars > b.dollars_per_day {
+            Some("the flow's budget for today is used up".to_owned())
+        } else if run_turns > b.turns_per_run || run_tokens > b.tokens_per_run || run_dollars > b.dollars_per_run {
+            Some("the run's budget is used up".to_owned())
+        } else {
+            None
+        };
+        if let Some(why) = over {
+            self.stop_run(instance, run, &format!("{node}: {why}"));
+        }
     }
 
     fn start_run(&mut self, instance: &str, node: &str, value: V) -> Result<i64, String> {
@@ -898,6 +961,7 @@ impl Engine {
     fn effect(&mut self, instance: &str, run: i64, node: &Node, n: u32, inputs: Inputs) {
         let Some(inst) = self.instances.get_mut(instance) else { return };
         let mut attempt = 1;
+        let mut restarted = false;
         match inst.log.task(run, &node.id, n) {
             Ok(Some(t)) if t.state == "done" || t.state == "failed" => {
                 let out = t.result.unwrap_or_default();
@@ -919,10 +983,12 @@ impl Engine {
                     return;
                 }
                 attempt = t.attempt + 1;
+                restarted = graph::effect_of(node, &inst.catalog) == Some(neo_desktop::control::schema::Effect::Outward);
             }
             _ => {}
         }
-        let task = Task::new(run, n, inputs, attempt);
+        let mut task = Task::new(run, n, inputs, attempt);
+        task.restarted = restarted;
         let busy = inst.busy.get(&node.id).map_or(0, Vec::len);
         let room = match node.concurrency {
             // Questions don't wait for each other.
@@ -949,12 +1015,17 @@ impl Engine {
             Concurrency::Latest => {
                 r.outstanding += 1;
                 let old = inst.busy.remove(&node.id).unwrap_or_default();
+                // A task put aside takes its question with it.
+                let asked: Vec<String> = old.iter().filter(|t| t.asking).flat_map(|t| self.pending.iter().filter(|(_, p)| p.instance == instance && p.row.run == t.run && matches!(&p.purpose, safety::Purpose::Call { node: id, n } | safety::Purpose::Guard { tool: id, n, .. } if *id == node.id && *n == t.n)).map(|(id, _)| id.clone())).collect();
                 for t in &old {
                     t.cancel.store(true, Ordering::SeqCst);
                     let _ = inst.log.task_ended(t.run, &node.id, t.n, "cancelled", None);
                     if let Some(r) = inst.runs.get_mut(&t.run) {
                         r.outstanding = r.outstanding.saturating_sub(1);
                     }
+                }
+                for id in asked {
+                    self.drop_question(&id);
                 }
                 self.start_task(instance, node, task);
                 for t in old {
@@ -970,14 +1041,20 @@ impl Engine {
             return;
         }
         let Some(inst) = self.instances.get(instance) else { return };
-        match self.verdict(inst, node, &task) {
-            safety::Verdict::Run => {}
+        let verdict = self.verdict(inst, node, &task);
+        match verdict {
+            safety::Verdict::Run(uses) => {
+                for a in uses {
+                    self.used.insert((instance.to_owned(), a, node.id.clone()));
+                }
+            }
             safety::Verdict::Refuse(why) => return self.refuse(instance, node, task, why),
             safety::Verdict::Ask { action, from } => return self.ask_call(instance, node, task, action, from),
         }
         if node.kind == Kind::Agent {
             return self.start_agent(instance, node, task);
         }
+        let Some(inst) = self.instances.get(instance) else { return };
         // A program's secret, in its environment only.
         let mut env = vec![];
         if node.kind == Kind::Program
@@ -1015,6 +1092,10 @@ impl Engine {
 
     fn done(&mut self, instance: &str, run: i64, node_id: &str, n: u32, outputs: Outputs) {
         let Some(inst) = self.instances.get_mut(instance) else { return };
+        // Whatever a task gives, with every secret this flow handed out put
+        // out of sight, before it is logged, told or sent on.
+        let hidden = inst.log.hidden();
+        let outputs: Outputs = if hidden.is_empty() { outputs } else { outputs.into_iter().map(|(k, v)| (k, V { data: crate::secrets::scrub_json(&v.data, &hidden), ..v })).collect() };
         let Some(busy) = inst.busy.get_mut(node_id) else { return };
         let Some(i) = busy.iter().position(|t| t.run == run && t.n == n) else { return };
         let task = busy.remove(i);
@@ -1053,7 +1134,8 @@ impl Engine {
         let mut heard_error = false;
         for (port, v) in out {
             // For an editor to light the wire: what came out, and how far it can be trusted.
-            let mut told = json!({ "flow": instance, "run": run, "node": node_id, "port": port, "value": summary(&v.data), "trusted": v.trust == crate::value::Trust::Trusted });
+            let hidden = inst.log.hidden();
+            let mut told = json!({ "flow": instance, "run": run, "node": node_id, "port": port, "value": summary(&crate::secrets::scrub_json(&v.data, &hidden)), "trusted": v.trust == crate::value::Trust::Trusted });
             if let crate::value::Trust::Untrusted(from) = &v.trust {
                 told["from"] = json!(from);
             }
@@ -1105,6 +1187,8 @@ impl Engine {
         if r.outstanding == 0 && !waiting {
             let failed = r.failed.clone();
             inst.runs.remove(&run);
+            let prefix = format!("{instance}/{run}/");
+            self.used.retain(|(_, a, _)| !a.starts_with(&prefix));
             let state = if failed.is_some() { "failed" } else { "done" };
             let _ = inst.log.end_run(run, state, failed.as_deref());
             (self.cfg.emit)("run-ended", json!({ "flow": instance, "run": run, "state": state, "reason": failed }));

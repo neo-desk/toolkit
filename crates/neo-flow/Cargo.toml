@@ -25,6 +25,10 @@ keyring = { version = "3.6", features = ["apple-native", "windows-native", "asyn
 # client (async), on a small runtime of the agent's thread.
 anthropic = { version = "0.5", features = ["schemars"] }
 tokio = { version = "1", features = ["rt"] }
+# Reading URLs as a browser does (WHATWG), for host grants.
+url = "2"
+# Random tokens and keys, from the system.
+getrandom = "0.3"
 
 # A program left running by a runtime that stopped: its command line on
 # macOS and Windows (Linux reads /proc).

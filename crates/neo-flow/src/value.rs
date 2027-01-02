@@ -40,33 +40,61 @@ impl Trust {
     }
 }
 
+/// A person's yes, carried on the value an Approval node let through: it
+/// lets an outward command go only in the run it was given in, and only
+/// on the values that came straight from that answer. Anything a behavior
+/// keeps, or that is made from a value without it, has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Yes {
+    /// The question it answered: `FLOW/RUN/NODE/N`.
+    pub approval: String,
+    pub run: i64,
+}
+
 /// A value on a wire.
 #[derive(Clone, Debug, PartialEq)]
 pub struct V {
     pub data: Value,
     pub trust: Trust,
+    /// The yes it carries, if an Approval node let it through.
+    pub yes: Option<Yes>,
 }
 
 impl V {
     pub fn trusted(data: Value) -> Self {
-        Self { data, trust: Trust::Trusted }
+        Self { data, trust: Trust::Trusted, yes: None }
     }
 
     pub fn untrusted(data: Value, from: impl Into<String>) -> Self {
-        Self { data, trust: Trust::Untrusted(from.into()) }
+        Self { data, trust: Trust::Untrusted(from.into()), yes: None }
     }
 
-    /// Made from `self`, so as trusted as it.
+    pub fn with_trust(data: Value, trust: Trust) -> Self {
+        Self { data, trust, yes: None }
+    }
+
+    /// Made from `self` alone, in the same firing: as trusted as it, and
+    /// with its yes.
     pub fn derive(&self, data: Value) -> Self {
-        Self { data, trust: self.trust.clone() }
+        Self { data, trust: self.trust.clone(), yes: self.yes.clone() }
+    }
+
+    /// The same, without a yes: as a behavior keeps it.
+    pub fn kept(&self) -> Self {
+        Self { data: self.data.clone(), trust: self.trust.clone(), yes: None }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({ "value": self.data, "trust": self.trust.to_json() })
+        let mut v = json!({ "value": self.data, "trust": self.trust.to_json() });
+        if let Some(y) = &self.yes {
+            v["yes"] = json!({ "approval": y.approval, "run": y.run });
+        }
+        v
     }
 
     pub fn from_json(v: &Value) -> Self {
-        Self { data: v.get("value").cloned().unwrap_or(Value::Null), trust: Trust::from_json(v.get("trust").unwrap_or(&Value::Null)) }
+        let yes = v.get("yes").and_then(|y| Some(Yes { approval: y.get("approval")?.as_str()?.to_owned(), run: y.get("run")?.as_i64()? }));
+        Self { data: v.get("value").cloned().unwrap_or(Value::Null), trust: Trust::from_json(v.get("trust").unwrap_or(&Value::Null)), yes }
     }
 }
 

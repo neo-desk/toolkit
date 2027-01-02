@@ -76,6 +76,13 @@ pub struct ApprovalRow {
     pub answer: Option<String>,
     pub by: Option<String>,
     pub fields: Option<Value>,
+    /// Exactly what it asks about (the action, its arguments and where
+    /// they came from, or the Approval node's question and value): a
+    /// question kept over a restart is taken up again only for the same.
+    pub what: String,
+    /// Whether the yes it was given has let its task start: a yes lets one
+    /// thing go, once.
+    pub used: bool,
 }
 
 impl ApprovalRow {
@@ -120,6 +127,18 @@ impl Log {
              CREATE TABLE IF NOT EXISTS usage (run INTEGER NOT NULL, node TEXT NOT NULL, n INTEGER NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, dollars REAL NOT NULL, turns INTEGER NOT NULL, at REAL NOT NULL);",
         )
         .map_err(err)?;
+        // Added after the first logs were written.
+        let has = |col: &str| -> Result<bool, String> {
+            let mut q = db.prepare("SELECT name FROM pragma_table_info('approvals')").map_err(err)?;
+            let names: Vec<String> = q.query_map([], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+            Ok(names.iter().any(|n| n == col))
+        };
+        if !has("what")? {
+            db.execute_batch("ALTER TABLE approvals ADD COLUMN what TEXT").map_err(err)?;
+        }
+        if !has("used")? {
+            db.execute_batch("ALTER TABLE approvals ADD COLUMN used INTEGER NOT NULL DEFAULT 0").map_err(err)?;
+        }
         Ok(Self { db, hidden: std::sync::Mutex::new(vec![]) })
     }
 
@@ -153,7 +172,7 @@ impl Log {
     pub fn approval_asked(&self, a: &ApprovalRow) -> Result<(), String> {
         self.db
             .execute(
-                "INSERT OR IGNORE INTO approvals (id, run, node, n, question, action, value, answers, form, sources, asked, deadline, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'waiting')",
+                "INSERT OR IGNORE INTO approvals (id, run, node, n, question, action, value, answers, form, sources, asked, deadline, state, what) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'waiting', ?13)",
                 params![
                     a.id,
                     a.run,
@@ -166,7 +185,8 @@ impl Log {
                     a.form.to_string(),
                     self.clean(a.sources.to_string()),
                     a.asked,
-                    a.deadline
+                    a.deadline,
+                    self.clean(a.what.clone())
                 ],
             )
             .map_err(err)
@@ -181,6 +201,23 @@ impl Log {
             )
             .map_err(err)
             .map(drop)
+    }
+
+    /// Its yes has let its task start, and lets nothing more.
+    pub fn approval_used(&self, id: &str) -> Result<(), String> {
+        self.db.execute("UPDATE approvals SET used = 1 WHERE id = ?1", [id]).map_err(err).map(drop)
+    }
+
+    /// An id for a question asked again in place of `base`: `base~2`.
+    pub fn fresh_id(&self, base: &str) -> Result<String, String> {
+        let n: i64 = self.db.query_row("SELECT COUNT(*) FROM approvals WHERE id = ?1 OR id LIKE ?1 || '~%'", [base], |r| r.get(0)).map_err(err)?;
+        Ok(format!("{base}~{}", n + 1))
+    }
+
+    /// `text` as it would be written: with every secret handed out so far
+    /// put out of sight.
+    pub fn cleaned(&self, text: String) -> String {
+        self.clean(text)
     }
 
     fn approval_row(r: &rusqlite::Row) -> rusqlite::Result<ApprovalRow> {
@@ -202,10 +239,12 @@ impl Log {
             answer: r.get(13)?,
             by: r.get(14)?,
             fields: r.get::<_, Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok()),
+            what: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
+            used: r.get::<_, i64>(17)? != 0,
         })
     }
 
-    const APPROVAL: &str = "SELECT id, run, node, n, question, action, value, answers, form, sources, asked, deadline, state, answer, by, fields FROM approvals";
+    const APPROVAL: &str = "SELECT id, run, node, n, question, action, value, answers, form, sources, asked, deadline, state, answer, by, fields, what, used FROM approvals";
 
     pub fn approval(&self, id: &str) -> Result<Option<ApprovalRow>, String> {
         self.db.query_row(&format!("{} WHERE id = ?1", Self::APPROVAL), [id], Self::approval_row).optional().map_err(err)
@@ -305,6 +344,11 @@ impl Log {
             })
             .optional()
             .map_err(err)
+    }
+
+    /// What a task was given, as logged.
+    pub fn task_inputs(&self, run: i64, node: &str, n: u32) -> Result<Option<String>, String> {
+        self.db.query_row("SELECT inputs FROM tasks WHERE run = ?1 AND node = ?2 AND n = ?3", params![run, node, n], |r| r.get(0)).optional().map_err(err)
     }
 
     /// Written before the task does anything, so a runtime that stops while

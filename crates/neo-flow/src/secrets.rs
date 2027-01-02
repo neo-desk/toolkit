@@ -77,11 +77,19 @@ pub fn valid_name(name: &str) -> bool {
 
 /// `text` with every secret in `handed` put out of sight. Secrets shorter
 /// than four characters are left, as they would match too much.
+///
+/// Each secret is looked for as it is and as JSON writes it inside a
+/// string (a `"` as `\"`, a `\` as `\\`, and so on), since much of what
+/// is written is JSON text.
 pub fn scrub(text: &str, handed: &[String]) -> String {
     let mut out = text.to_owned();
     for s in handed.iter().filter(|s| s.len() >= 4) {
-        if out.contains(s.as_str()) {
-            out = out.replace(s.as_str(), "[a secret]");
+        let quoted = serde_json::to_string(s).unwrap_or_default();
+        let escaped = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or_default().to_owned();
+        for form in [s.as_str(), escaped.as_str()] {
+            if !form.is_empty() && out.contains(form) {
+                out = out.replace(form, "[a secret]");
+            }
         }
     }
     out
@@ -209,6 +217,8 @@ mod tests {
         let handed = vec!["ghp_abcdef".to_owned(), "ab".to_owned()];
         assert_eq!(scrub("token ghp_abcdef ab", &handed), "token [a secret] ab");
         assert_eq!(scrub_json(&json!({ "a": ["x ghp_abcdef"] }), &handed), json!({ "a": ["x [a secret]"] }));
+        let odd = vec!["pa\"ss\\word".to_owned()];
+        assert_eq!(scrub(&json!({ "a": odd[0] }).to_string(), &odd), r#"{"a":"[a secret]"}"#, "found in JSON text too");
         assert!(valid_name("anthropic") && !valid_name("a b") && !valid_name(""));
     }
 }

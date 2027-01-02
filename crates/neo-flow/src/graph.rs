@@ -143,6 +143,15 @@ pub fn answers(node: &Node) -> Vec<String> {
     }
 }
 
+/// The answers of an Approval node that are a person's yes: its `yes`
+/// list, or `allow` if that is one of its answers. Only these outputs
+/// carry a yes on to an outward command; never `timeout` or `answer`.
+pub fn yes_answers(node: &Node) -> Vec<String> {
+    let answers = answers(node);
+    let named: Vec<String> = node.settings.get("yes").and_then(Value::as_array).map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()).unwrap_or_else(|| vec!["allow".into()]);
+    named.into_iter().filter(|w| answers.contains(w) && !matches!(w.as_str(), "timeout" | "answer")).collect()
+}
+
 /// The backends an agent can use.
 pub const BACKENDS: [&str; 2] = ["claude-code", "anthropic"];
 
@@ -298,14 +307,20 @@ impl Warning {
 }
 
 /// What a node does when it runs: a command's declared effect (outward if
-/// it declares none), change for a program, none for the rest.
+/// it declares none); a program's `effect` as its template says, else
+/// outward if an agent can use it as a tool (what it is given is then the
+/// model's to choose), else change; none for the rest.
 pub fn effect_of(node: &Node, catalog: &dyn Catalog) -> Option<Effect> {
     match node.kind {
         Kind::Command => Some(node.text("command").and_then(|c| catalog.command(c)).and_then(|s| s.effect).unwrap_or(Effect::Outward)),
-        Kind::Program => Some(Effect::Change),
+        Kind::Program => Some(node.text("effect").and_then(Effect::parse).unwrap_or(if node.settings.get(TOOL_WIRED) == Some(&Value::Bool(true)) { Effect::Outward } else { Effect::Change })),
         _ => None,
     }
 }
+
+/// Set by [`read`] on a program wired into an agent's tools, so that
+/// [`effect_of`] knows.
+pub const TOOL_WIRED: &str = "#tool";
 
 /// Nodes that feed `id` by value wires (events and behaviors), and those
 /// that feed them, and so on.
@@ -330,9 +345,9 @@ pub fn upstream<'a>(id: &str, nodes: &'a [Node], wires: &[Wire]) -> Vec<&'a Node
     out
 }
 
-/// Whether a person's answer to an Approval node comes before `id` on a
-/// wire: an answer's output, not its timeout, which goes on with no one's
-/// yes.
+/// Whether a person's yes to an Approval node comes before `id` on a
+/// wire: a yes answer's output, not its timeout, its `answer` or a no.
+/// For warnings only: what lets a command run is the yes its values carry.
 pub fn approved_upstream(id: &str, nodes: &[Node], wires: &[Wire]) -> bool {
     let mut seen: Vec<String> = vec![id.to_owned()];
     let mut todo = vec![id.to_owned()];
@@ -340,7 +355,7 @@ pub fn approved_upstream(id: &str, nodes: &[Node], wires: &[Wire]) -> bool {
         for w in wires.iter().filter(|w| w.from.port != "tool" && w.from.port != "memory" && w.to.iter().any(|t| t.node == cur)) {
             let Some(n) = nodes.iter().find(|n| n.id == w.from.node) else { continue };
             if n.kind == Kind::Approval {
-                if w.from.port != "timeout" {
+                if yes_answers(n).contains(&w.from.port) {
                     return true;
                 }
                 continue;
@@ -447,7 +462,7 @@ impl Schemas {
         let params = |v: &Value| -> Option<Vec<Param>> {
             v.as_array()?
                 .iter()
-                .map(|p| Some(Param { name: p["name"].as_str()?.to_owned(), ty: schema::parse_type(p["type"].as_str()?).ok()?, optional: p["optional"].as_bool().unwrap_or(false) }))
+                .map(|p| Some(Param { name: p["name"].as_str()?.to_owned(), ty: schema::parse_type(p["type"].as_str()?).ok()?, optional: p["optional"].as_bool().unwrap_or(false), target: p["target"].as_bool().unwrap_or(true) }))
                 .collect()
         };
         for c in commands.as_array().into_iter().flatten() {
@@ -807,6 +822,14 @@ pub fn read(text: &str, bound: &Map<String, Value>, catalog: &dyn Catalog) -> Re
             }
         }
     }
+    // A program an agent uses as a tool acts as the model says.
+    for w in &wires {
+        if w.from.port == "tool" && w.to.iter().any(|t| t.port == "tools")
+            && let Some(n) = nodes.iter_mut().find(|n| n.id == w.from.node && n.kind == Kind::Program)
+        {
+            n.settings.insert(TOOL_WIRED.into(), Value::Bool(true));
+        }
+    }
     let limits = Limits { run: root.get("limits").and_then(|l| l.get("run-seconds")).and_then(Value::as_f64).filter(|s| *s > 0.0).map_or(Limits::default().run, Duration::from_secs_f64) };
     let warnings = warn(&nodes, &wires, catalog);
     if problems.is_empty() { Ok(Template { title, version, params, needs: root.get("needs").cloned().unwrap_or(Value::Null), nodes, wires, limits, warnings }) } else { Err(problems) }
@@ -887,10 +910,15 @@ fn check_settings(n: &Node, catalog: &dyn Catalog) -> Vec<String> {
             need_text("app", &mut out);
             need_text("setting", &mut out);
         }
-        Kind::Program => match n.settings.get("argv") {
-            Some(Value::Array(a)) if !a.is_empty() && a.iter().all(Value::is_string) => {}
-            _ => out.push(format!("node {id}: a program node needs argv, a list of the program and its arguments")),
-        },
+        Kind::Program => {
+            match n.settings.get("argv") {
+                Some(Value::Array(a)) if !a.is_empty() && a.iter().all(Value::is_string) => {}
+                _ => out.push(format!("node {id}: a program node needs argv, a list of the program and its arguments")),
+            }
+            if n.settings.get("effect").is_some_and(|e| e.as_str().and_then(Effect::parse).is_none()) {
+                out.push(format!("node {id}: effect should be read, change or outward (what the program does: only looks, changes things here, or reaches other people or can't be undone)"));
+            }
+        }
         Kind::Timer => {
             let every = n.seconds("every");
             let at = n.text("at");
@@ -941,6 +969,15 @@ fn check_settings(n: &Node, catalog: &dyn Catalog) -> Vec<String> {
                     out.push(format!("node {id}: answers should be a list of words, as [\"allow\", \"deny\"]"));
                 } else if let Some(bad) = words.iter().find(|w| !valid_id(w) || matches!(**w, "timeout" | "answer")) {
                     out.push(format!("node {id}: “{bad}” can't be an answer: use letters, digits, - and _, and not timeout or answer"));
+                }
+            }
+            if let Some(y) = n.settings.get("yes") {
+                let all = answers(n);
+                let words: Vec<&str> = y.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                if y.as_array().is_none_or(|a| a.len() != words.len()) {
+                    out.push(format!("node {id}: yes should be a list of the answers that mean yes, as [\"allow\"]"));
+                } else if let Some(bad) = words.iter().find(|w| !all.iter().any(|a| a == *w)) {
+                    out.push(format!("node {id}: yes names “{bad}”, which is not one of its answers ({})", all.join(", ")));
                 }
             }
             if let Some(f) = n.settings.get("fields") {

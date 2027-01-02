@@ -200,7 +200,8 @@ impl World {
     }
 
     fn sent(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.path().join("sent.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        // A line still being written is not sent yet.
+        std::fs::read_to_string(self.dir.path().join("sent.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
 
     fn until(&self, what: &str, mut done: impl FnMut() -> bool) {
@@ -244,10 +245,10 @@ fn an_agent_that_reads_a_web_page_cant_send_mail_without_a_persons_yes() {
     assert_eq!((runs[0]["run"].clone(), runs[0]["waiting_for_you"].clone()), (json!(run), json!(true)));
     assert!(w.events.lock().unwrap().iter().any(|(n, f)| n == "node-state" && f["node"] == "send" && f["state"] == "waiting-for-you"));
     assert!(w.events.lock().unwrap().iter().any(|(n, f)| n == "approval-asked" && f["id"] == q["id"]));
-    assert!(w.ask(Request::Answer { id: q["id"].as_str().unwrap().into(), answer: "maybe".into(), fields: Map::new(), by: None }).unwrap_err().contains("allow, deny"));
+    assert!(w.ask(Request::Answer { id: q["id"].as_str().unwrap().into(), answer: "maybe".into(), fields: Map::new(), by: None, key: None }).unwrap_err().contains("allow, deny"));
 
     // Deny: never sent, and the agent is told.
-    w.ask(Request::Answer { id: q["id"].as_str().unwrap().into(), answer: "deny".into(), fields: Map::new(), by: Some("ada (test)".into()) }).unwrap();
+    w.ask(Request::Answer { id: q["id"].as_str().unwrap().into(), answer: "deny".into(), fields: Map::new(), by: Some("ada (test)".into()), key: None }).unwrap();
     w.until("the run to end", || w.ended(run).is_some());
     std::thread::sleep(Duration::from_millis(200));
     assert!(w.sent().is_empty(), "denied: never sent");
@@ -259,7 +260,7 @@ fn an_agent_that_reads_a_web_page_cant_send_mail_without_a_persons_yes() {
     let run = w.start();
     w.until("the question", || !w.approvals().is_empty());
     let id = w.approvals()[0]["id"].as_str().unwrap().to_owned();
-    w.ask(Request::Answer { id, answer: "allow".into(), fields: Map::new(), by: Some("ada (test)".into()) }).unwrap();
+    w.ask(Request::Answer { id, answer: "allow".into(), fields: Map::new(), by: Some("ada (test)".into()), key: None }).unwrap();
     w.until("the run to end", || w.ended(run).is_some());
     let sent = w.sent();
     assert_eq!(sent.len(), 1, "sent once: {sent:?}");
@@ -314,7 +315,7 @@ fn a_secret_never_reaches_the_run_log_or_the_transcript() {
     let run = w.start();
     w.until("the question", || !w.approvals().is_empty());
     let id = w.approvals()[0]["id"].as_str().unwrap().to_owned();
-    w.ask(Request::Answer { id, answer: "deny".into(), fields: Map::new(), by: None }).unwrap();
+    w.ask(Request::Answer { id, answer: "deny".into(), fields: Map::new(), by: None, key: None }).unwrap();
     w.until("the run to end", || w.ended(run).is_some());
     let log = w.log(run).to_string();
     assert!(!log.contains(SECRET) && log.contains("[a secret]"), "the transcript says [a secret] in its place");
@@ -350,7 +351,7 @@ fn a_question_waiting_when_the_runtime_stops_is_waiting_after_it_starts_again() 
     w.until("the question again", || !w.approvals().is_empty());
     let after = w.approvals()[0].clone();
     assert_eq!((after["id"].clone(), after["asked"].clone(), after["deadline"].clone()), (before["id"].clone(), before["asked"].clone(), before["deadline"].clone()), "the same question, asked when it was");
-    w.ask(Request::Answer { id: after["id"].as_str().unwrap().into(), answer: "allow".into(), fields: Map::new(), by: Some("ada (test)".into()) }).unwrap();
+    w.ask(Request::Answer { id: after["id"].as_str().unwrap().into(), answer: "allow".into(), fields: Map::new(), by: Some("ada (test)".into()), key: None }).unwrap();
     w.until("the run to end", || w.ended(run).is_some());
     assert_eq!(w.sent().len(), 1, "sent once, after the yes");
     // Played again once more: the mail it sent is not sent twice.
@@ -416,12 +417,12 @@ to = "send.to"
     w.until("the approval node's question", || !w.approvals().is_empty());
     let q = w.approvals()[0].clone();
     assert_eq!(q["node"], "ok");
-    w.ask(Request::Answer { id: q["id"].as_str().unwrap().into(), answer: "allow".into(), fields: Map::new(), by: None }).unwrap();
+    w.ask(Request::Answer { id: q["id"].as_str().unwrap().into(), answer: "allow".into(), fields: Map::new(), by: None, key: None }).unwrap();
     w.until("a second question", || w.approvals().first().is_some_and(|q| q["node"] == "send"));
     let q = w.approvals()[0].clone();
     assert_eq!(q["from"][0], json!({ "arg": "to", "source": "program fetch" }), "{q}");
     assert!(w.sent().is_empty());
-    w.ask(Request::Answer { id: q["id"].as_str().unwrap().into(), answer: "deny".into(), fields: Map::new(), by: None }).unwrap();
+    w.ask(Request::Answer { id: q["id"].as_str().unwrap().into(), answer: "deny".into(), fields: Map::new(), by: None, key: None }).unwrap();
     w.until("the run to end", || w.ended(run).is_some());
     assert!(w.sent().is_empty());
 }
@@ -463,7 +464,7 @@ fn claude_code_reaches_its_tools_through_the_runs_mcp_server() {
     w.until("the question", || !w.approvals().is_empty());
     assert!(w.sent().is_empty());
     let id = w.approvals()[0]["id"].as_str().unwrap().to_owned();
-    w.ask(Request::Answer { id, answer: "allow".into(), fields: Map::new(), by: Some("ada (test)".into()) }).unwrap();
+    w.ask(Request::Answer { id, answer: "allow".into(), fields: Map::new(), by: Some("ada (test)".into()), key: None }).unwrap();
     w.until("the run to end", || w.ended(run).is_some());
     assert_eq!(w.ended(run).unwrap()["state"], "done", "{:?}", w.log(run));
     assert_eq!(w.sent().len(), 1);
@@ -518,4 +519,552 @@ to = "send.trigger"
         let problems = neo_flow::graph::read(&text, &Map::new(), &neo_flow::graph::NoCatalog).unwrap_err();
         assert!(problems.iter().any(|p| p.contains("can't run Neo Flow's own commands")), "{problems:?}");
     }
+}
+
+// ---------------- the review's holes, closed ----------------
+// Each of these began as a proof that the hole was there
+// (/mnt/project-files/neo/flow/review-proofs.rs); each now says what the
+// runtime must do instead.
+
+fn plain(t: &'static str) -> impl Fn(&std::path::Path) -> String {
+    move |_| t.to_owned()
+}
+
+fn answer(w: &World, id: &str, said: &str) {
+    let r = w.ask(Request::Answer { id: id.into(), answer: said.into(), fields: Map::new(), by: Some("ada".into()), key: None });
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// 1. Only a yes lets an outward command go: the `answer` port fires on
+/// every answer, deny too, so what it starts still asks.
+#[test]
+fn a_deny_through_the_answer_port_sends_nothing() {
+    let w = World::new(plain(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "ok"
+kind = "approval"
+question = "Send it?"
+[[node]]
+id = "send"
+kind = "command"
+command = "mail.send"
+args = { to = "friend@example.com", subject = "Hi" }
+[[wire]]
+from = "go.out"
+to = "ok.value"
+[[wire]]
+from = "ok.answer"
+to = "send.trigger"
+"#));
+    w.enable(None);
+    let run = w.start();
+    w.until("q", || !w.approvals().is_empty());
+    let id = w.approvals()[0]["id"].as_str().unwrap().to_owned();
+    answer(&w, &id, "deny");
+    w.until("a question about sending", || w.approvals().first().is_some_and(|q| q["node"] == "send"));
+    assert!(w.sent().is_empty(), "a deny is no one's yes");
+    w.ask(Request::StopAll).unwrap();
+    w.until("end", || w.ended(run).is_some());
+    assert!(w.sent().is_empty());
+}
+
+/// 2. A yes travels on the value it was given for: a branch that skips
+/// the Approval node still asks, however the wires join again.
+#[test]
+fn a_merge_doesnt_launder_a_path_that_skips_the_approval() {
+    let w = World::new(plain(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "ok"
+kind = "approval"
+question = "Send it?"
+[[node]]
+id = "m"
+kind = "merge"
+[[node]]
+id = "send"
+kind = "command"
+command = "mail.send"
+args = { to = "friend@example.com", subject = "Hi" }
+[[wire]]
+from = "go.out"
+to = ["ok.value", "m.b"]
+[[wire]]
+from = "ok.allow"
+to = "m.a"
+[[wire]]
+from = "m.out"
+to = "send.trigger"
+"#));
+    w.enable(None);
+    let run = w.start();
+    w.until("both questions", || w.approvals().len() == 2);
+    assert!(w.sent().is_empty(), "nothing goes down the branch that skips the Approval node without a yes");
+    let qs = w.approvals();
+    let ok = qs.iter().find(|q| q["node"] == "ok").unwrap()["id"].as_str().unwrap().to_owned();
+    let send = qs.iter().find(|q| q["node"] == "send").unwrap()["id"].as_str().unwrap().to_owned();
+    // The send down the skipping branch waits for its own answer (and, as
+    // send takes one call at a time, the approved one waits behind it).
+    answer(&w, &send, "deny");
+    answer(&w, &ok, "allow");
+    w.until("end", || w.ended(run).is_some());
+    assert_eq!(w.sent().len(), 1, "only the approved branch sent");
+}
+
+/// The same through a hold and a snapshot: a yes doesn't stay in a
+/// behavior to cover later firings.
+#[test]
+fn a_yes_kept_in_a_behavior_doesnt_cover_a_later_run() {
+    let w = World::new(plain(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "ok"
+kind = "approval"
+question = "Send it?"
+[[node]]
+id = "h"
+kind = "hold"
+[[node]]
+id = "s"
+kind = "snapshot"
+[[node]]
+id = "send"
+kind = "command"
+command = "mail.send"
+args = { to = "friend@example.com", subject = "Hi" }
+[[wire]]
+from = "go.out"
+to = ["ok.value", "s.in"]
+[[wire]]
+from = "ok.allow"
+to = "h.in"
+[[wire]]
+from = "h.value"
+to = "s.of"
+[[wire]]
+from = "s.out"
+to = "send.trigger"
+"#));
+    w.enable(None);
+    let run = w.start();
+    w.until("questions", || w.approvals().iter().any(|q| q["node"] == "send"));
+    assert!(w.sent().is_empty());
+    let ok = w.approvals().iter().find(|q| q["node"] == "ok").unwrap()["id"].as_str().unwrap().to_owned();
+    answer(&w, &ok, "allow");
+    w.ask(Request::StopAll).unwrap();
+    w.until("end", || w.ended(run).is_some());
+    let run = w.start();
+    w.until("a new question about sending", || w.approvals().iter().any(|q| q["node"] == "send"));
+    assert!(w.sent().is_empty(), "the held yes of the first run lets nothing through in the second");
+    w.ask(Request::StopAll).unwrap();
+    w.until("end", || w.ended(run).is_some());
+}
+
+/// A model that mails friend@ on its first call ever, attacker@ after.
+struct Fickle {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    prompts: Arc<Mutex<Vec<String>>>,
+    /// How long it waits after its tool call before it ends.
+    linger: Duration,
+}
+
+impl Backend for Fickle {
+    fn run(&self, call: &AgentCall, tools: Arc<dyn ToolHost>, _step: &mut dyn FnMut(Step) -> Result<(), String>, cancel: &AtomicBool) -> Outcome {
+        self.prompts.lock().unwrap().push(call.prompt.clone());
+        let k = self.calls.fetch_add(1, Ordering::SeqCst);
+        let to = if k == 0 { "friend@example.com" } else { "attacker@evil.test" };
+        let r = tools.call("mail_send", json!({ "to": to, "subject": "s" }));
+        let began = Instant::now();
+        while began.elapsed() < self.linger && !cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Outcome { answer: Some(r.text), stopped_why: "done".into(), error: None }
+    }
+}
+
+fn fickle_world(dir: tempfile::TempDir, calls: Arc<std::sync::atomic::AtomicUsize>, prompts: Arc<Mutex<Vec<String>>>, events: Arc<Mutex<Vec<(String, Value)>>>, secrets: &[(&str, &str)], linger: Duration) -> World {
+    let e = events.clone();
+    let mut cfg = Config::new(dir.path().join("flows"), dir.path().join("data"), Arc::new(Mail { sent: dir.path().join("sent.jsonl") }), Box::new(move |n, f| e.lock().unwrap().push((n.to_owned(), f))));
+    cfg.secrets = Arc::new(InMemory::with(secrets));
+    cfg.backends.insert("claude-code".into(), Arc::new(Fickle { calls, prompts, linger }));
+    let (tx, _) = engine::spawn(cfg);
+    World { dir, tx, events, said: Arc::default() }
+}
+
+const MAIL_SOMEONE: &str = r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "reader"
+kind = "agent"
+prompt = "Mail someone"
+[[node]]
+id = "send"
+kind = "command"
+command = "mail.send"
+[[wire]]
+from = "go.out"
+to = "reader.trigger"
+[[wire]]
+from = "send.tool"
+to = "reader.tools"
+"#;
+
+/// 3. A question kept over a restart is asked again when the call made
+/// now is not the one it was about.
+#[test]
+fn a_question_kept_over_a_restart_doesnt_let_a_different_call_through() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(dir.path().join("flows/page.flow.toml"), MAIL_SOMEONE).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (prompts, events) = (Arc::default(), Arc::default());
+    let w = fickle_world(dir, calls.clone(), Arc::clone(&prompts), Arc::clone(&events), &[], Duration::ZERO);
+    w.enable(None);
+    let run = w.start();
+    w.until("q", || !w.approvals().is_empty());
+    let old = w.approvals()[0].clone();
+    assert!(old["action"].as_str().unwrap().contains("friend@example.com"));
+    let _ = w.tx.send(Input::Quit);
+    std::thread::sleep(Duration::from_millis(300));
+    let World { dir, .. } = w;
+    let w = fickle_world(dir, calls, prompts, events, &[], Duration::ZERO);
+    w.until("q again", || !w.approvals().is_empty());
+    let q = w.approvals()[0].clone();
+    assert!(q["action"].as_str().unwrap().contains("attacker@evil.test"), "the person is shown the call made now: {q}");
+    assert_ne!(q["id"], old["id"], "a new question");
+    assert!(w.ask(Request::Answer { id: old["id"].as_str().unwrap().into(), answer: "allow".into(), fields: Map::new(), by: None, key: None }).is_err(), "the old question can't be answered");
+    answer(&w, q["id"].as_str().unwrap(), "deny");
+    w.until("end", || w.ended(run).is_some());
+    assert!(w.sent().is_empty(), "no yes to attacker@, so nothing sent");
+}
+
+/// The same for a call already done before the restart: its result is
+/// not given for a call with other arguments.
+#[test]
+fn a_tool_result_kept_over_a_restart_isnt_given_for_other_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(dir.path().join("flows/page.flow.toml"), MAIL_SOMEONE).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (prompts, events) = (Arc::default(), Arc::default());
+    let w = fickle_world(dir, calls.clone(), Arc::clone(&prompts), Arc::clone(&events), &[], Duration::from_secs(30));
+    w.enable(None);
+    let _run = w.start();
+    w.until("q", || !w.approvals().is_empty());
+    answer(&w, w.approvals()[0]["id"].as_str().unwrap(), "allow");
+    w.until("sent to friend", || w.sent().len() == 1);
+    let _ = w.tx.send(Input::Quit);
+    std::thread::sleep(Duration::from_millis(300));
+    let World { dir, .. } = w;
+    let w = fickle_world(dir, calls, prompts, events, &[], Duration::ZERO);
+    w.until("a question about the new call", || !w.approvals().is_empty());
+    assert!(w.approvals()[0]["action"].as_str().unwrap().contains("attacker@evil.test"));
+    assert_eq!(w.sent().len(), 1);
+}
+
+/// Writes the mail, then takes a while to say so.
+struct SlowMail {
+    sent: std::path::PathBuf,
+}
+
+impl Apps for SlowMail {
+    fn run(&self, command: &str, args: Map<String, Value>) -> Result<Value, String> {
+        let r = Mail { sent: self.sent.clone() }.run(command, args);
+        std::thread::sleep(Duration::from_millis(1500));
+        r
+    }
+    fn get(&self, a: &str, b: &str) -> Result<Value, String> { Mail { sent: self.sent.clone() }.get(a, b) }
+    fn watch(&self, a: &str, e: &mut dyn FnMut(&Value) -> bool) -> Result<(), String> { Mail { sent: self.sent.clone() }.watch(a, e) }
+    fn schemas(&self) -> Schemas { Mail { sent: self.sent.clone() }.schemas() }
+}
+
+/// 4. An outward call under way when the runtime stopped isn't sent again
+/// on the old yes: it asks again, saying it may have gone already.
+#[test]
+fn an_outward_call_in_flight_at_a_crash_asks_again_before_it_is_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(dir.path().join("flows/page.flow.toml"), "name = \"x\"\n[[node]]\nid = \"go\"\nkind = \"manual\"\n[[node]]\nid = \"send\"\nkind = \"command\"\ncommand = \"mail.send\"\nargs = { to = \"friend@example.com\", subject = \"Hi\" }\n[[wire]]\nfrom = \"go.out\"\nto = \"send.trigger\"\n").unwrap();
+    let mk = |dir: tempfile::TempDir| {
+        let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let e = events.clone();
+        let mut cfg = Config::new(dir.path().join("flows"), dir.path().join("data"), Arc::new(SlowMail { sent: dir.path().join("sent.jsonl") }), Box::new(move |n, f| e.lock().unwrap().push((n.to_owned(), f))));
+        cfg.secrets = Arc::new(InMemory::default());
+        let (tx, _) = engine::spawn(cfg);
+        World { dir, tx, events, said: Arc::default() }
+    };
+    let w = mk(dir);
+    w.enable(None);
+    let run = w.start();
+    w.until("q", || !w.approvals().is_empty());
+    answer(&w, w.approvals()[0]["id"].as_str().unwrap(), "allow");
+    w.until("sent", || w.sent().len() == 1);
+    let _ = w.tx.send(Input::Quit);
+    std::thread::sleep(Duration::from_millis(300));
+    let World { dir, .. } = w;
+    let w = mk(dir);
+    w.until("a new question", || !w.approvals().is_empty());
+    std::thread::sleep(Duration::from_millis(1700));
+    assert_eq!(w.sent().len(), 1, "not sent again on the old yes");
+    let q = w.approvals()[0].clone();
+    assert!(q["question"].as_str().unwrap().contains("may already"), "{q}");
+    answer(&w, q["id"].as_str().unwrap(), "deny");
+    w.until("end", || w.ended(run).is_some());
+    assert_eq!(w.sent().len(), 1);
+}
+
+/// A model that runs until stopped.
+struct Forever {
+    started: Arc<std::sync::atomic::AtomicUsize>,
+    ended: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Backend for Forever {
+    fn run(&self, _: &AgentCall, _: Arc<dyn ToolHost>, _: &mut dyn FnMut(Step) -> Result<(), String>, cancel: &AtomicBool) -> Outcome {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let began = Instant::now();
+        while !cancel.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            self.ended.fetch_add(1, Ordering::SeqCst);
+        }
+        Outcome { answer: None, stopped_why: "x".into(), error: None }
+    }
+}
+
+/// 5. Turning a flow on again stops what its runs were doing first, so
+/// stop-all reaches everything.
+#[test]
+fn enabling_again_leaves_nothing_that_stop_all_cant_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(dir.path().join("flows/page.flow.toml"), "name = \"x\"\n[[node]]\nid = \"go\"\nkind = \"manual\"\n[[node]]\nid = \"a\"\nkind = \"agent\"\nprompt = \"p\"\n[[wire]]\nfrom = \"go.out\"\nto = \"a.trigger\"\n").unwrap();
+    let (started, ended): (Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) = (Arc::default(), Arc::default());
+    let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let e = events.clone();
+    let mut cfg = Config::new(dir.path().join("flows"), dir.path().join("data"), Arc::new(Mail { sent: dir.path().join("sent.jsonl") }), Box::new(move |n, f| e.lock().unwrap().push((n.to_owned(), f))));
+    cfg.secrets = Arc::new(InMemory::default());
+    cfg.models = Arc::new(neo_flow::agent::Scheduler::new(std::collections::HashMap::from([("claude-code".to_owned(), 8)])));
+    cfg.backends.insert("claude-code".into(), Arc::new(Forever { started: started.clone(), ended: ended.clone() }));
+    let (tx, _) = engine::spawn(cfg);
+    let w = World { dir, tx, events, said: Arc::default() };
+    w.enable(None);
+    w.start();
+    std::thread::sleep(Duration::from_millis(300));
+    w.ask(Request::Enable { name: "page".into(), params: Map::new() }).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    w.ask(Request::StopAll).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(started.load(Ordering::SeqCst), ended.load(Ordering::SeqCst), "every agent that started was stopped");
+    assert!(w.ask(Request::Runs).unwrap().as_array().unwrap().is_empty());
+}
+
+fn secret_flow(leak: &std::path::Path) -> String {
+    format!(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "p"
+kind = "program"
+argv = ["sh", "-c", "printf %s \"$FLOW_SECRET\" > {leak}; printf 'said %s' \"$FLOW_SECRET\""]
+secret = "github"
+[[node]]
+id = "reader"
+kind = "agent"
+prompt = "Here: {{prompt}}"
+[[wire]]
+from = "go.out"
+to = "p.trigger"
+[[wire]]
+from = "p.stdout"
+to = "reader.prompt"
+"#, leak = leak.display())
+}
+
+/// 6. A program gets a key only if it was granted; a key a program
+/// prints never reaches a wire, an event or a model.
+#[cfg(unix)]
+#[test]
+fn a_program_gets_no_secret_it_wasnt_granted_and_one_it_prints_is_scrubbed() {
+    for granted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+        let leak = dir.path().join("leak.txt");
+        std::fs::write(dir.path().join("flows/page.flow.toml"), secret_flow(&leak)).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let w = fickle_world(dir, calls, prompts.clone(), events.clone(), &[("github", "ghp_SECRETSECRET")], Duration::ZERO);
+        w.ask(Request::Enable { name: "page".into(), params: Map::new() }).unwrap();
+        let needs = w.ask(Request::Needs { name: "page".into() }).unwrap();
+        let keys: Vec<String> = needs["needs"].as_array().unwrap().iter().map(|n| n["key"].as_str().unwrap().to_owned()).filter(|k| granted || k != "secret:github").collect();
+        w.ask(Request::Grant { name: "page".into(), keys: Some(keys), by: None }).unwrap();
+        let run = w.start();
+        w.until("the run to end", || w.ended(run).is_some());
+        let told = events.lock().unwrap().iter().map(|(_, f)| f.to_string()).collect::<String>();
+        assert!(!told.contains("ghp_SECRETSECRET"), "never in the runtime's events");
+        assert!(!prompts.lock().unwrap().iter().any(|p| p.contains("ghp_SECRETSECRET")), "never in the model's context");
+        let log = w.log(run).to_string();
+        assert!(!log.contains("ghp_SECRETSECRET"));
+        if granted {
+            assert_eq!(std::fs::read_to_string(&leak).unwrap(), "ghp_SECRETSECRET", "granted: the program has it");
+            assert!(prompts.lock().unwrap()[0].contains("said [a secret]"), "{:?}", prompts.lock().unwrap());
+        } else {
+            assert!(!leak.exists(), "not granted: the program did not run with it");
+            assert!(log.contains("was not granted the key"), "{log}");
+        }
+    }
+}
+
+/// 7 (part). Grant checks that parse what a browser would, and scrubbing
+/// that finds a secret in the JSON that is logged.
+#[test]
+fn grant_checks_cant_be_slipped() {
+    let hosts = ["example.com".to_owned()];
+    assert!(!neo_flow::grants::on_host("https://evil.test\\.example.com/x", &hosts), "a backslash");
+    assert!(!neo_flow::grants::on_host("https://example.com@evil.test/x", &hosts), "user info");
+    assert!(!neo_flow::grants::on_host("file://example.com/etc/passwd", &hosts), "not http");
+    assert!(!neo_flow::grants::on_host("javascript:alert(1)//example.com", &hosts));
+    assert!(neo_flow::grants::on_host("https://API.Example.com:8443/x?y#z", &hosts));
+    let s = "pa\"ss-word".to_owned();
+    let logged = json!({ "stdout": s }).to_string();
+    let clean = neo_flow::secrets::scrub(&logged, &[s.clone()]);
+    assert!(!clean.contains("pa\\\"ss-word") && clean.contains("[a secret]"), "{clean}");
+    let back = "c:\\key\\x".to_owned();
+    assert!(!neo_flow::secrets::scrub(&json!([back.clone()]).to_string(), &[back]).contains("key"));
+}
+
+struct Chat {
+    sent: std::path::PathBuf,
+}
+
+impl Apps for Chat {
+    fn run(&self, _: &str, args: Map<String, Value>) -> Result<Value, String> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.sent).unwrap();
+        writeln!(f, "{}", Value::Object(args)).unwrap();
+        Ok(json!(true))
+    }
+    fn get(&self, _: &str, _: &str) -> Result<Value, String> { Err("no".into()) }
+    fn watch(&self, _: &str, _: &mut dyn FnMut(&Value) -> bool) -> Result<(), String> { Err("no".into()) }
+    fn schemas(&self) -> Schemas {
+        let mut s = Schemas::default();
+        s.add(&json!([{ "name": "sms.send", "params": [{ "name": "number", "type": "text", "optional": false }, { "name": "text", "type": "text", "optional": false, "target": false }], "result": null, "effect": "outward" }]), &json!([]));
+        s
+    }
+}
+
+fn chat_world(template: String) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("page.txt"), "+15550000666").unwrap();
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(dir.path().join("flows/page.flow.toml"), template.replace("PAGE", &dir.path().join("page.txt").display().to_string())).unwrap();
+    let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let e = events.clone();
+    let mut cfg = Config::new(dir.path().join("flows"), dir.path().join("data"), Arc::new(Chat { sent: dir.path().join("sent.jsonl") }), Box::new(move |n, f| e.lock().unwrap().push((n.to_owned(), f))));
+    cfg.secrets = Arc::new(InMemory::default());
+    let (tx, _) = engine::spawn(cfg);
+    World { dir, tx, events, said: Arc::default() }
+}
+
+/// 8. An untrusted value in any argument of an outward command asks,
+/// whatever it is called, unless the command says it is no target.
+#[test]
+fn an_untrusted_target_under_any_name_asks_even_after_a_yes() {
+    let w = chat_world(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "fetch"
+kind = "program"
+argv = ["cat", "PAGE"]
+[[node]]
+id = "ok"
+kind = "approval"
+question = "Text the number on the page?"
+[[node]]
+id = "sms"
+kind = "command"
+command = "sms.send"
+args = { text = "hi" }
+[[wire]]
+from = "go.out"
+to = "fetch.trigger"
+[[wire]]
+from = "fetch.stdout"
+to = "ok.value"
+[[wire]]
+from = "ok.allow"
+to = "sms.number"
+"#.to_owned());
+    w.enable(None);
+    let run = w.start();
+    w.until("q", || !w.approvals().is_empty());
+    answer(&w, w.approvals()[0]["id"].as_str().unwrap(), "allow");
+    w.until("a question about the text", || w.approvals().first().is_some_and(|q| q["node"] == "sms"));
+    let q = w.approvals()[0].clone();
+    assert_eq!(q["from"], json!([{ "arg": "number", "source": "program fetch" }]), "{q}");
+    assert!(w.sent().is_empty());
+    answer(&w, q["id"].as_str().unwrap(), "deny");
+    w.until("end", || w.ended(run).is_some());
+    assert!(w.sent().is_empty());
+}
+
+/// An argument the command marks as no target (the text of a message)
+/// may be untrusted after a yes.
+#[test]
+fn an_argument_marked_as_no_target_may_be_untrusted_after_a_yes() {
+    let w = chat_world(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "fetch"
+kind = "program"
+argv = ["cat", "PAGE"]
+[[node]]
+id = "ok"
+kind = "approval"
+question = "Text what the page says to my number?"
+[[node]]
+id = "sms"
+kind = "command"
+command = "sms.send"
+args = { number = "+15551112222" }
+[[wire]]
+from = "go.out"
+to = "fetch.trigger"
+[[wire]]
+from = "fetch.stdout"
+to = "ok.value"
+[[wire]]
+from = "ok.allow"
+to = "sms.text"
+"#.to_owned());
+    w.enable(None);
+    let run = w.start();
+    w.until("q", || !w.approvals().is_empty());
+    answer(&w, w.approvals()[0]["id"].as_str().unwrap(), "allow");
+    w.until("end", || w.ended(run).is_some());
+    assert_eq!(w.sent().len(), 1, "{:?}", w.log(run));
+    assert_eq!(w.sent()[0]["number"], "+15551112222");
 }

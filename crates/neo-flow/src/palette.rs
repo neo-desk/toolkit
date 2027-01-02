@@ -144,6 +144,7 @@ pub fn kinds() -> Vec<KindInfo> {
     let approval = vec![
         SettingInfo { default: Some(json!("Go on?")), ..needed("question", "text", "What you are asked, with the value's fields put in: \"Send this to {to}?\"", json!("Go on?")) },
         SettingInfo { default: Some(json!(["allow", "deny"])), ..s("answers", "list text", "The answers, one output each.") },
+        SettingInfo { default: Some(json!(["allow"])), ..s("yes", "list text", "The answers that mean yes: only their outputs let an outward command after them run without asking again.") },
         s("fields", "json", "What else you can fill in when you answer, as a table of name = type: { note = \"text?\" }."),
         SettingInfo { default: Some(json!(3600)), ..s("timeout", "number", "Seconds to wait for an answer before going down timeout.") },
     ];

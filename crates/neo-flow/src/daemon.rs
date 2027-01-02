@@ -57,9 +57,10 @@ fn commands() -> Commands<Msg> {
         .effect(Effect::Read)
         .query("approvals", "", "list json", "Every question waiting for a person: what it would do exactly, the answers, the form, and where untrusted values came from.", move |_, r| ask(Request::Approvals, r))
         .effect(Effect::Read)
-        .query("answer", "id: text, answer: text, fields?: json, by?: text", "{id: text, answer: text, by: text}", "Answers a question ID (as flow.approvals gives it) with ANSWER, and the form's FIELDS; BY says who answered.", move |a, r| {
+        .query("answer", "id: text, answer: text, fields?: json, by?: text, key?: text", "{id: text, answer: text, by: text}", "Answers a question ID with ANSWER, and the form's FIELDS; KEY is the question's key, which flow.approvals gives only to NeoShell and Neo Flow's editor.", move |a, r| {
             let fields = a.get(2).and_then(Value::as_object).cloned().unwrap_or_default();
-            ask(Request::Answer { id: text(a, 0)?, answer: text(a, 1)?, fields, by: a.optional(3, neo_desktop::control::Args::text)? }, r)
+            let key = a.optional(4, neo_desktop::control::Args::text)?.ok_or("an answer needs the question's key: answer from NeoShell or Neo Flow's editor")?;
+            ask(Request::Answer { id: text(a, 0)?, answer: text(a, 1)?, fields, by: a.optional(3, neo_desktop::control::Args::text)?, key: Some(key) }, r)
         })
         .effect(Effect::Change)
         .query("needs", "name: text", "json", "What the flow needs, in plain words, and what it has been granted.", move |a, r| ask(Request::Needs { name: text(a, 0)? }, r))
