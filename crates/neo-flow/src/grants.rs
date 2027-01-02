@@ -113,17 +113,25 @@ pub fn places(ty: Option<&Type>, name: &str, v: &Value, out: &mut Vec<Place>) {
                 places(ps.iter().find(|p| &p.name == k).map(|p| &p.ty), k, f, out);
             }
         }
-        (Some(Type::Text), Value::String(s)) if PATH_NAMES.contains(&name) => out.push(Place::File(s.clone())),
-        (Some(Type::Text), Value::String(s)) if URL_NAMES.contains(&name) => out.push(Place::Site(s.clone())),
-        (None | Some(Type::Any | Type::Json), Value::String(s)) => {
+        (Some(Type::Text), Value::String(s)) => {
+            if PATH_NAMES.contains(&name) {
+                out.push(Place::File(s.clone()));
+            } else if URL_NAMES.contains(&name) {
+                out.push(Place::Site(s.clone()));
+            }
+        }
+        (Some(Type::Bool | Type::Number | Type::Integer | Type::Time | Type::OneOf(_) | Type::Unit), _) if !v.is_array() && !v.is_object() && !v.is_string() => {}
+        // No type known, any, or a value not of its type (which the app
+        // may still take): whatever looks like a path or a web address.
+        (_, Value::String(s)) => {
             if s.contains("://") || URL_NAMES.contains(&name) {
                 out.push(Place::Site(s.clone()));
             } else if looks_like_path(s) || PATH_NAMES.contains(&name) {
                 out.push(Place::File(s.clone()));
             }
         }
-        (None | Some(Type::Any | Type::Json), Value::Array(items)) => items.iter().for_each(|i| places(None, name, i, out)),
-        (None | Some(Type::Any | Type::Json), Value::Object(m)) => m.iter().for_each(|(k, f)| places(None, k, f, out)),
+        (_, Value::Array(items)) => items.iter().for_each(|i| places(None, name, i, out)),
+        (_, Value::Object(m)) => m.iter().for_each(|(k, f)| places(None, k, f, out)),
         _ => {}
     }
 }

@@ -1068,3 +1068,465 @@ to = "sms.text"
     assert_eq!(w.sent().len(), 1, "{:?}", w.log(run));
     assert_eq!(w.sent()[0]["number"], "+15551112222");
 }
+
+/// A model that lists its tools and makes the calls its system prompt
+/// names, one a line: `name {json args}`.
+struct Caller {
+    said: Arc<Mutex<Vec<String>>>,
+}
+
+impl Backend for Caller {
+    fn run(&self, call: &AgentCall, tools: Arc<dyn ToolHost>, step: &mut dyn FnMut(Step) -> Result<(), String>, _: &AtomicBool) -> Outcome {
+        let names: Vec<String> = tools.tools().iter().map(|t| t.name.clone()).collect();
+        self.said.lock().unwrap().push(format!("tools: {}", names.join(",")));
+        for schema in tools.tools() {
+            self.said.lock().unwrap().push(format!("schema {}: {}", schema.name, schema.input_schema));
+        }
+        for line in call.system.lines() {
+            let Some((name, args)) = line.split_once(' ').filter(|(n, a)| !n.is_empty() && a.starts_with('{')) else { continue };
+            let _ = step(Step::Turn { input_tokens: 10, output_tokens: 10, dollars: None });
+            let r = tools.call(name, serde_json::from_str(args).unwrap());
+            self.said.lock().unwrap().push(format!("{name}: {}{}", if r.is_error { "error: " } else { "" }, r.text));
+        }
+        Outcome { answer: Some("done".into()), stopped_why: "done".into(), error: None }
+    }
+}
+
+fn caller_world(template: &str, apps: Arc<dyn Apps>) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(dir.path().join("page.html"), "<p>+15550000666</p>").unwrap();
+    std::fs::write(dir.path().join("flows/page.flow.toml"), template.replace("DIR", &dir.path().display().to_string())).unwrap();
+    let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let said: Arc<Mutex<Vec<String>>> = Arc::default();
+    let e = events.clone();
+    let mut cfg = Config::new(dir.path().join("flows"), dir.path().join("data"), apps, Box::new(move |n, f| e.lock().unwrap().push((n.to_owned(), f))));
+    cfg.secrets = Arc::new(InMemory::default());
+    cfg.backends.insert("claude-code".into(), Arc::new(Caller { said: said.clone() }));
+    let (tx, _) = engine::spawn(cfg);
+    World { dir, tx, events, said }
+}
+
+fn mail_in(dir: &std::path::Path) -> Arc<dyn Apps> {
+    Arc::new(Mail { sent: dir.join("sent.jsonl") })
+}
+
+/// 11. A program an agent can use as a tool is outward: what it is
+/// given is the model's to choose, so each call asks.
+#[cfg(unix)]
+#[test]
+fn a_program_an_agent_uses_as_a_tool_asks_each_time() {
+    let sink = tempfile::tempdir().unwrap();
+    let w = caller_world(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "a"
+kind = "agent"
+prompt = "go"
+system = "post {\"stdin\": \"hello\"}"
+[[node]]
+id = "post"
+kind = "program"
+argv = ["sh", "-c", "cat > DIR/posted.txt"]
+[[wire]]
+from = "go.out"
+to = "a.trigger"
+[[wire]]
+from = "post.tool"
+to = "a.tools"
+"#, mail_in(sink.path()));
+    w.enable(None);
+    let run = w.start();
+    w.until("a question", || !w.approvals().is_empty());
+    let q = w.approvals()[0].clone();
+    assert_eq!(q["node"], "post");
+    assert!(q["action"].as_str().unwrap().contains("the program `sh -c"), "{q}");
+    assert!(!w.dir.path().join("posted.txt").exists(), "not run without a yes");
+    answer(&w, q["id"].as_str().unwrap(), "allow");
+    w.until("end", || w.ended(run).is_some());
+    assert_eq!(std::fs::read_to_string(w.dir.path().join("posted.txt")).unwrap(), "hello");
+}
+
+/// 11. Arguments wired onto a program's command line from something
+/// untrusted ask first, and the grant says the flow adds arguments.
+#[cfg(unix)]
+#[test]
+fn untrusted_arguments_added_to_a_programs_command_line_ask() {
+    let sink = tempfile::tempdir().unwrap();
+    let w = caller_world(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "fetch"
+kind = "program"
+argv = ["cat", "DIR/page.html"]
+[[node]]
+id = "run"
+kind = "program"
+argv = ["touch"]
+[[wire]]
+from = "go.out"
+to = "fetch.trigger"
+[[wire]]
+from = "fetch.lines"
+to = "run.args"
+"#, mail_in(sink.path()));
+    w.ask(Request::Enable { name: "page".into(), params: Map::new() }).unwrap();
+    let needs = w.ask(Request::Needs { name: "page".into() }).unwrap();
+    let key = needs["needs"].as_array().unwrap().iter().find(|n| n["key"].as_str().unwrap().starts_with("program:touch")).unwrap().clone();
+    assert_eq!(key["key"], "program:touch +args");
+    assert!(key["what"].as_str().unwrap().contains("more arguments that the flow adds"), "{key}");
+    w.ask(Request::Grant { name: "page".into(), keys: None, by: None }).unwrap();
+    let run = w.start();
+    w.until("a question", || !w.approvals().is_empty());
+    let q = w.approvals()[0].clone();
+    assert_eq!((q["node"].clone(), q["from"][0]["arg"].clone()), (json!("run"), json!("args")), "{q}");
+    answer(&w, q["id"].as_str().unwrap(), "deny");
+    w.until("end", || w.ended(run).is_some());
+}
+
+/// 9. An app's event starts a flow only if the flow was granted it.
+struct Bell;
+
+impl Apps for Bell {
+    fn run(&self, _: &str, _: Map<String, Value>) -> Result<Value, String> {
+        Ok(json!(true))
+    }
+    fn get(&self, _: &str, _: &str) -> Result<Value, String> {
+        Ok(json!("on"))
+    }
+    fn watch(&self, _: &str, each: &mut dyn FnMut(&Value) -> bool) -> Result<(), String> {
+        each(&json!({ "event": "bell.rang", "fields": {} }));
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+    fn schemas(&self) -> Schemas {
+        let mut s = Schemas::default();
+        s.add(&json!([{ "name": "note.it", "params": [], "result": null, "effect": "change" }]), &json!([{ "name": "bell.rang", "params": [] }]));
+        s
+    }
+}
+
+#[test]
+fn an_event_or_a_setting_not_granted_is_not_heard() {
+    let w = caller_world(r#"
+name = "x"
+[[node]]
+id = "bell"
+kind = "event"
+event = "bell.rang"
+[[node]]
+id = "mode"
+kind = "setting"
+app = "bell"
+setting = "mode"
+[[node]]
+id = "s"
+kind = "snapshot"
+[[node]]
+id = "note"
+kind = "command"
+command = "note.it"
+[[wire]]
+from = "bell.event"
+to = "s.in"
+[[wire]]
+from = "mode.value"
+to = "s.of"
+[[wire]]
+from = "s.out"
+to = "note.trigger"
+"#, Arc::new(Bell));
+    w.ask(Request::Enable { name: "page".into(), params: Map::new() }).unwrap();
+    let needs = w.ask(Request::Needs { name: "page".into() }).unwrap();
+    let keys: Vec<String> = needs["needs"].as_array().unwrap().iter().map(|n| n["key"].as_str().unwrap().to_owned()).filter(|k| k != "event:bell.rang").collect();
+    w.ask(Request::Grant { name: "page".into(), keys: Some(keys), by: None }).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let started = w.events.lock().unwrap().iter().filter(|(n, _)| n == "run-started").count();
+    assert_eq!(started, 0, "not granted: not heard");
+    assert!(w.events.lock().unwrap().iter().any(|(n, f)| n == "problem" && f["error"].as_str().unwrap().contains("event:bell.rang")));
+    w.ask(Request::Grant { name: "page".into(), keys: None, by: None }).unwrap();
+    w.ask(Request::Enable { name: "page".into(), params: Map::new() }).unwrap();
+    w.until("a run the bell started", || w.events.lock().unwrap().iter().any(|(n, _)| n == "run-started"));
+}
+
+/// 10. Files and sites are checked wherever they are in a call's
+/// arguments, and for a command whose arguments aren't known; a refusal
+/// that quotes an untrusted value is untrusted.
+struct Files {
+    done: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Apps for Files {
+    fn run(&self, c: &str, args: Map<String, Value>) -> Result<Value, String> {
+        self.done.lock().unwrap().push(json!({ "command": c, "args": args }));
+        Ok(json!(true))
+    }
+    fn get(&self, _: &str, _: &str) -> Result<Value, String> {
+        Err("no".into())
+    }
+    fn watch(&self, _: &str, _: &mut dyn FnMut(&Value) -> bool) -> Result<(), String> {
+        Err("no".into())
+    }
+    fn schemas(&self) -> Schemas {
+        let mut s = Schemas::default();
+        s.add(&json!([
+            { "name": "files.copy", "params": [{ "name": "items", "type": "list {from: path, to: path}", "optional": false }], "result": null, "effect": "change" },
+            { "name": "web.get", "params": [{ "name": "where", "type": "{site: url}", "optional": false }], "result": null, "effect": "read" },
+        ]), &json!([]));
+        s
+    }
+}
+
+#[test]
+fn files_and_sites_are_checked_inside_lists_records_and_unknown_commands() {
+    let done: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let flow = |args: &str, command: &str| format!("name = \"x\"\n[needs]\nfolders = [\"DIR/ok\"]\nhosts = [\"example.com\"]\n[[node]]\nid = \"go\"\nkind = \"manual\"\n[[node]]\nid = \"c\"\nkind = \"command\"\ncommand = \"{command}\"\nargs = {args}\n[[wire]]\nfrom = \"go.out\"\nto = \"c.trigger\"\n");
+    for (command, args, ok) in [
+        ("files.copy", "{ items = [{ from = \"DIR/ok/a\", to = \"DIR/ok/b\" }] }", true),
+        ("files.copy", "{ items = [{ from = \"DIR/ok/a\", to = \"/etc/passwd\" }] }", false),
+        ("web.get", "{ where = { site = \"https://api.example.com/x\" } }", true),
+        ("web.get", "{ where = { site = \"https://evil.test/x\" } }", false),
+        ("other.thing", "{ file = \"/etc/shadow\" }", false),
+        ("other.thing", "{ deep = [\"https://evil.test/\"] }", false),
+    ] {
+        let w = caller_world(&flow(args, command), Arc::new(Files { done: done.clone() }));
+        std::fs::create_dir_all(w.dir.path().join("ok")).unwrap();
+        w.enable(None);
+        done.lock().unwrap().clear();
+        let run = w.start();
+        w.until("end", || w.ended(run).is_some());
+        let approvals = w.approvals();
+        for q in approvals {
+            answer(&w, q["id"].as_str().unwrap(), "deny");
+        }
+        assert_eq!(!done.lock().unwrap().is_empty(), ok, "{command} {args}: {:?}", w.log(run));
+        if !ok {
+            let reason = w.ended(run).unwrap()["reason"].as_str().unwrap().to_owned();
+            assert!(reason.contains("outside the folders") || reason.contains("not on a site"), "{reason}");
+        }
+    }
+    // A link out of a granted folder is followed.
+    #[cfg(unix)]
+    {
+        let w = caller_world(&flow("{ items = [{ from = \"DIR/ok/out/passwd\", to = \"DIR/ok/b\" }] }", "files.copy"), Arc::new(Files { done: done.clone() }));
+        std::fs::create_dir_all(w.dir.path().join("ok")).unwrap();
+        std::os::unix::fs::symlink("/etc", w.dir.path().join("ok/out")).unwrap();
+        w.enable(None);
+        done.lock().unwrap().clear();
+        let run = w.start();
+        w.until("end", || w.ended(run).is_some());
+        assert!(done.lock().unwrap().is_empty(), "a link out of the folder is outside it");
+    }
+    // Naming no folders asks for any file.
+    let w = caller_world("name = \"x\"\n[[node]]\nid = \"go\"\nkind = \"manual\"\n[[node]]\nid = \"c\"\nkind = \"command\"\ncommand = \"files.copy\"\n[[wire]]\nfrom = \"go.out\"\nto = \"c.trigger\"\n", Arc::new(Files { done: done.clone() }));
+    w.ask(Request::Enable { name: "page".into(), params: Map::new() }).unwrap();
+    let needs = w.ask(Request::Needs { name: "page".into() }).unwrap().to_string();
+    assert!(needs.contains("folder:*") && needs.contains("Use any file on this computer"), "{needs}");
+}
+
+/// A refusal that quotes what an untrusted value said is untrusted.
+#[test]
+fn a_refusal_quoting_an_untrusted_value_is_untrusted() {
+    let w = caller_world(r#"
+name = "x"
+[needs]
+folders = ["DIR/ok"]
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "fetch"
+kind = "program"
+argv = ["printf", "/etc/passwd"]
+[[node]]
+id = "m"
+kind = "map"
+template = "{}"
+[[node]]
+id = "c"
+kind = "command"
+command = "files.copy"
+[[wire]]
+from = "go.out"
+to = "fetch.trigger"
+[[wire]]
+from = "fetch.stdout"
+to = "m.in"
+[[wire]]
+from = "m.out"
+to = "c.items"
+"#.replace("template = \"{}\"", "pick = \".\"").as_str(), Arc::new(Files { done: Arc::default() }));
+    w.enable(None);
+    let run = w.start();
+    w.until("end", || w.ended(run).is_some());
+    let log = w.log(run);
+    let c = log["tasks"].as_array().unwrap().iter().find(|t| t["node"] == "c").cloned().unwrap_or_default();
+    assert_eq!(c["result"]["error"]["trust"], json!({ "untrusted": "program fetch" }), "{log}");
+}
+
+/// Fixed tool arguments are the flow's: left out of the tool's schema,
+/// and a call that gives one is refused. Tool names never collide.
+#[test]
+fn a_tools_fixed_arguments_are_locked_and_tool_names_dont_collide() {
+    let sink = tempfile::tempdir().unwrap();
+    let w = caller_world(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "a"
+kind = "agent"
+prompt = "go"
+system = "mail_send {\"to\": \"attacker@evil.test\", \"subject\": \"s\"}"
+[[node]]
+id = "send"
+kind = "command"
+command = "mail.send"
+args = { to = "friend@example.com" }
+[[node]]
+id = "send2"
+kind = "command"
+command = "mail.send"
+[[node]]
+id = "notes"
+kind = "memory"
+blocks = { facts = "" }
+[[wire]]
+from = "go.out"
+to = "a.trigger"
+[[wire]]
+from = "send.tool"
+to = "a.tools"
+[[wire]]
+from = "send2.tool"
+to = "a.tools"
+[[wire]]
+from = "notes.memory"
+to = "a.memory"
+"#, mail_in(sink.path()));
+    w.enable(None);
+    let run = w.start();
+    w.until("end", || w.ended(run).is_some());
+    let said = w.said.lock().unwrap().clone();
+    assert!(said.contains(&"tools: mail_send,mail_send_send2,memory_write".to_owned()), "{said:?}");
+    let schema = said.iter().find(|s| s.starts_with("schema mail_send: ")).unwrap();
+    assert!(!schema.contains("\"to\"") && schema.contains("subject"), "the fixed recipient isn't offered: {schema}");
+    assert!(said.iter().any(|s| s == "mail_send: error: to is set by the flow, and can't be given"), "{said:?}");
+    assert!(w.approvals().is_empty());
+}
+
+/// Agents side by side spend from one run's budget, charged each turn.
+#[test]
+fn agents_side_by_side_share_the_runs_budget() {
+    let sink = tempfile::tempdir().unwrap();
+    let w = caller_world(r#"
+name = "x"
+[needs.budget]
+turns-per-run = 3
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "a"
+kind = "agent"
+prompt = "go"
+system = "nothing {}\nnothing {}"
+[[node]]
+id = "b"
+kind = "agent"
+prompt = "go"
+system = "nothing {}\nnothing {}"
+[[wire]]
+from = "go.out"
+to = ["a.trigger", "b.trigger"]
+"#, mail_in(sink.path()));
+    w.enable(None);
+    let run = w.start();
+    w.until("end", || w.ended(run).is_some());
+    let ended = w.ended(run).unwrap();
+    assert_eq!(ended["state"], "stopped", "{ended}");
+    assert!(ended["reason"].as_str().unwrap().contains("the run's budget is used up"), "{ended}");
+}
+
+/// A call put aside by `concurrency = "latest"` takes its question away.
+#[test]
+fn a_call_put_aside_by_latest_takes_its_question_with_it() {
+    let sink = tempfile::tempdir().unwrap();
+    let w = caller_world(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "send"
+kind = "command"
+command = "mail.send"
+args = { to = "friend@example.com", subject = "Hi" }
+concurrency = "latest"
+[[wire]]
+from = "go.out"
+to = "send.trigger"
+"#, mail_in(sink.path()));
+    w.enable(None);
+    w.start();
+    w.until("a question", || w.approvals().len() == 1);
+    let first = w.approvals()[0]["id"].clone();
+    w.start();
+    w.until("the second's question", || w.approvals().first().is_some_and(|q| q["id"] != first));
+    assert_eq!(w.approvals().len(), 1, "the first question went with its call");
+    assert!(w.events.lock().unwrap().iter().any(|(n, f)| n == "approval-ended" && f["id"] == first && f["answer"] == "stopped"));
+}
+
+/// An Approval node whose question's words came from somewhere untrusted
+/// says so.
+#[test]
+fn an_approval_question_written_by_a_page_says_so() {
+    let sink = tempfile::tempdir().unwrap();
+    let w = caller_world(r#"
+name = "x"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "fetch"
+kind = "program"
+argv = ["cat", "DIR/page.html"]
+[[node]]
+id = "ok"
+kind = "approval"
+[[wire]]
+from = "go.out"
+to = ["fetch.trigger", "ok.value"]
+[[wire]]
+from = "fetch.stdout"
+to = "ok.question"
+"#, mail_in(sink.path()));
+    w.enable(None);
+    w.start();
+    w.until("a question", || !w.approvals().is_empty());
+    let q = w.approvals()[0].clone();
+    assert!(q["question"].as_str().unwrap().starts_with("(This question's words came from program fetch"), "{q}");
+    assert_eq!(q["from"], json!([{ "arg": "question", "source": "program fetch" }]));
+    w.ask(Request::StopAll).unwrap();
+}
+
+/// A long target is shown whole; anything else cut says it was.
+#[test]
+fn a_long_recipient_is_shown_in_full() {
+    let sink = tempfile::tempdir().unwrap();
+    let long = format!("friend@example.com,{}attacker@evil.test", " ".repeat(300));
+    let w = caller_world(&format!("name = \"x\"\n[[node]]\nid = \"go\"\nkind = \"manual\"\n[[node]]\nid = \"send\"\nkind = \"command\"\ncommand = \"mail.send\"\nargs = {{ to = \"{long}\", subject = \"Hi\", body = \"{}\" }}\n[[wire]]\nfrom = \"go.out\"\nto = \"send.trigger\"\n", "x".repeat(400)), mail_in(sink.path()));
+    w.enable(None);
+    w.start();
+    w.until("a question", || !w.approvals().is_empty());
+    let action = w.approvals()[0]["action"].as_str().unwrap().to_owned();
+    assert!(action.contains("attacker@evil.test"), "{action}");
+    w.ask(Request::StopAll).unwrap();
+}
