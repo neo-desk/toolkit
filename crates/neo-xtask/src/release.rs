@@ -83,7 +83,12 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Copies this computer's builds of every app into `out`, one program
+/// Every program released: each app's, by its name, and each helper's.
+fn programs() -> impl Iterator<Item = (&'static str, &'static str)> {
+    apps().iter().map(|a| (a.bin, a.name)).chain(crate::helpers().iter().map(|h| (*h, *h)))
+}
+
+/// Copies this computer's builds of every app (and helper) into `out`, one program
 /// each, named for its platform (`neo-files-linux-x86_64`,
 /// `neo-files-windows-x86_64.exe`), and lists them in
 /// `assets-<platform>.toml`.
@@ -91,14 +96,14 @@ pub fn package(out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let platform = update::platform();
     let mut list = String::new();
-    for app in apps() {
-        let program = std::fs::read(crate::built(app.bin)).map_err(|e| format!("{}: {e}", crate::built(app.bin).display()))?;
-        let file = format!("{}-{platform}{}", app.bin, std::env::consts::EXE_SUFFIX);
+    for (bin, name) in programs() {
+        let program = std::fs::read(crate::built(bin)).map_err(|e| format!("{}: {e}", crate::built(bin).display()))?;
+        let file = format!("{}-{platform}{}", bin, std::env::consts::EXE_SUFFIX);
         std::fs::write(out.join(&file), &program).map_err(|e| format!("{file}: {e}"))?;
         list.push_str(&format!(
             "[[assets]]\napp = {}\nname = {}\nplatform = {}\nfile = {}\nsha256 = {}\nsize = {}\n\n",
-            quote(app.bin),
-            quote(app.name),
+            quote(bin),
+            quote(name),
             quote(&platform),
             quote(&file),
             quote(&sha256_hex(&program)),
@@ -153,10 +158,10 @@ pub fn fetch(channel: Channel) -> Result<(PathBuf, update::Release), String> {
     println!("fetching {} from the {} channel", release.label(), channel.key());
     let dir = crate::target_dir().join("neo-release").join(channel.key());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for app in apps() {
-        let program = dir.join(format!("{}{}", app.bin, std::env::consts::EXE_SUFFIX));
-        update::install_from(repo, &release, app.bin, &program)?;
-        println!("fetched {}", app.name);
+    for (bin, name) in programs() {
+        let program = dir.join(format!("{}{}", bin, std::env::consts::EXE_SUFFIX));
+        update::install_from(repo, &release, bin, &program)?;
+        println!("fetched {name}");
     }
     Ok((dir, release))
 }

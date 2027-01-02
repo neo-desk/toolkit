@@ -22,6 +22,9 @@ pub struct Listing {
     /// The systems it is made for, as release file names begin
     /// (`linux`); none for every system.
     pub only_on: &'static [&'static str],
+    /// Programs its release carries beside it, installed next to it with
+    /// no menu entry of their own: Neo Flow's runtime, `neo-flow`.
+    pub helpers: &'static [&'static str],
 }
 
 impl Listing {
@@ -66,11 +69,15 @@ pub fn here() -> impl Iterator<Item = &'static Listing> {
 }
 
 const fn listing(app: AppInfo, repo: &'static str, entry: &'static str) -> Listing {
-    Listing { app, repo, entry, only_on: &[] }
+    Listing { app, repo, entry, only_on: &[], helpers: &[] }
 }
 
 const fn listing_on(only_on: &'static [&'static str], app: AppInfo, repo: &'static str, entry: &'static str) -> Listing {
-    Listing { app, repo, entry, only_on }
+    Listing { app, repo, entry, only_on, helpers: &[] }
+}
+
+const fn listing_with(helpers: &'static [&'static str], app: AppInfo, repo: &'static str, entry: &'static str) -> Listing {
+    Listing { app, repo, entry, only_on: &[], helpers }
 }
 
 /// Every Neo app, in the order the Installer shows them.
@@ -285,6 +292,24 @@ pub const ALL: &[Listing] = &[
         "https://github.com/neo-desk/installer",
         include_str!("../catalog/org.neo.Installer.desktop"),
     ),
+    // Flows of apps' commands and events, built in an editor; its runtime
+    // comes with it.
+    listing_with(
+        &["neo-flow"],
+        AppInfo {
+            bin: "neo-flow-editor",
+            id: "org.neo.Flow",
+            name: "Neo Flow",
+            former: "Neo Flow",
+            glyph: icons::NETWORK,
+            top: Color::hex(0x5FD3B8),
+            bottom: Color::hex(0x1F7A6B),
+            ink: Color::WHITE,
+            background: false,
+        },
+        "https://github.com/neo-desk/flow",
+        include_str!("../catalog/org.neo.Flow.desktop"),
+    ),
     // The bar along the top of Neo's own desktop, which is Linux's.
     listing_on(
         &["linux"],
@@ -324,6 +349,17 @@ mod tests {
             assert_eq!(find(&l.app.name.to_uppercase()).map(|f| f.app.bin), Some(l.app.bin));
         }
         assert!(find("nothing").is_none());
+    }
+
+    #[test]
+    fn neo_flow_is_listed_with_its_runtime() {
+        let flow = find("flow-editor").expect("Neo Flow is listed");
+        assert_eq!((flow.app.bin, flow.app.id, flow.repo, flow.helpers), ("neo-flow-editor", "org.neo.Flow", "https://github.com/neo-desk/flow", &["neo-flow"][..]));
+        assert_eq!(find("Neo Flow").map(|l| l.app.bin), Some("neo-flow-editor"));
+        assert!(flow.runs_on("windows-x86_64") && flow.runs_on("macos-aarch64"));
+        assert!(ALL.iter().filter(|l| l.app.bin != "neo-flow-editor").all(|l| l.helpers.is_empty()));
+        // Found on Windows, where sockets are not listed: the editor's, and the runtime's.
+        assert!(neo_desktop::control::ipc::KNOWN.contains(&flow.short()) && neo_desktop::control::ipc::KNOWN.contains(&"flow"));
     }
 
     #[test]

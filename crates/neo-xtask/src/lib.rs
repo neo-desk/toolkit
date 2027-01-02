@@ -62,6 +62,14 @@ pub struct Project {
 }
 
 static PROJECT: OnceLock<Project> = OnceLock::new();
+/// Programs released beside the apps, with no menu entry of their own.
+static HELPERS: OnceLock<&'static [&'static str]> = OnceLock::new();
+
+/// The programs this repository releases and installs beside its apps,
+/// with no menu entry of their own: Neo Flow's runtime, `neo-flow`.
+pub fn helpers() -> &'static [&'static str] {
+    HELPERS.get().copied().unwrap_or(&[])
+}
 
 fn project() -> &'static Project {
     PROJECT.get().expect("neo_xtask::main sets the project first")
@@ -133,6 +141,10 @@ fn build(stamp: Option<&release::Stamp>) -> Result<(), String> {
     for app in apps() {
         cmd.args(["-p", app.bin]);
     }
+    // A helper is a package of its own, in the workspace or a dependency.
+    for helper in helpers() {
+        cmd.args(["-p", helper]);
+    }
     match stamp {
         Some(stamp) => {
             println!("building for the {} channel", stamp.channel.key());
@@ -167,6 +179,14 @@ fn channel_option(args: &[String], name: &str, default: Option<Channel>) -> Resu
 }
 
 /// Does the task the command line asks for, for `project`'s apps.
+/// [`main`], for a repository whose release carries `helpers` beside its
+/// apps: programs built from packages of those names, released, fetched
+/// and installed next to the first app, with no menu entry of their own.
+pub fn main_with_helpers(project: Project, helpers: &'static [&'static str]) -> ExitCode {
+    let _ = HELPERS.set(helpers);
+    main(project)
+}
+
 pub fn main(project: Project) -> ExitCode {
     let _ = PROJECT.set(project);
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Neo Flow
+GenericName=Automation
+Comment=Join apps, programs and timers into flows that run by themselves
+Exec=neo-flow-editor
+Icon=org.neo.Flow
+Terminal=false
+Categories=Utility;Development;
+Keywords=flow;automation;nodes;graph;workflow;
+StartupNotify=true
+StartupWMClass=org.neo.Flow

@@ -83,6 +83,12 @@ pub fn install(listing: &Listing, release: &Release) -> Result<Record, String> {
     let here = installed(listing);
     let program = here.as_ref().map_or_else(|| program_path(&listing.app), |i| i.program.clone());
     update::install_from(listing.repo, release, listing.app.bin, &program)?;
+    // What comes with it, beside it, where the release has it for this computer.
+    for helper in listing.helpers {
+        if release.asset(helper, &update::platform()).is_some() {
+            update::install_from(listing.repo, release, helper, &program.with_file_name(format!("{helper}{}", std::env::consts::EXE_SUFFIX)))?;
+        }
+    }
     update::note_installed(listing.app.bin, &release.commit);
     if here.is_none() {
         add_to_launcher(listing, &program, &release.version)?;
