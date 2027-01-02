@@ -301,7 +301,7 @@ pub const ALL: &[Listing] = &[
             id: "org.neo.Flow",
             name: "Neo Flow",
             former: "Neo Flow",
-            glyph: icons::NETWORK,
+            glyph: icons::WORKFLOW,
             top: Color::hex(0x5FD3B8),
             bottom: Color::hex(0x1F7A6B),
             ink: Color::WHITE,
