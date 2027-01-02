@@ -132,9 +132,13 @@ pub struct Themes {
 }
 
 impl Themes {
-    /// The user's theme and those it inherits from, then `hicolor`.
+    /// The user's theme and those it inherits from, then `hicolor`. With
+    /// none chosen, GNOME's or KDE's own theme where installed: `hicolor`
+    /// alone has apps' icons but none for kinds of file or folders.
     pub fn current() -> Self {
-        Self::of(chosen().as_deref(), &bases())
+        let bases = bases();
+        let fallback = || ["Adwaita", "breeze"].into_iter().find(|name| bases.iter().any(|b| b.join(name).join("index.theme").is_file())).map(str::to_owned);
+        Self::of(chosen().or_else(fallback).as_deref(), &bases)
     }
 
     /// The theme named `name`, with what it inherits from and `hicolor`,
