@@ -26,6 +26,15 @@ keyring = { version = "3.6", features = ["apple-native", "windows-native", "asyn
 anthropic = { version = "0.5", features = ["schemars"] }
 tokio = { version = "1", features = ["rt"] }
 
+# A program left running by a runtime that stopped: its command line on
+# macOS and Windows (Linux reads /proc).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+# Typing a secret without it showing, in Windows' console.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 anthropic = { version = "0.5", features = ["schemars", "test-util"] }
 tempfile = "3"

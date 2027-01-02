@@ -133,17 +133,64 @@ pub fn cli(args: &[String], store: &dyn Secrets) -> Result<String, String> {
 /// A line from standard input, not echoed when it is a terminal.
 fn read_hidden() -> Result<String, String> {
     let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    #[cfg(unix)]
-    let restore = tty && std::process::Command::new("stty").arg("-echo").stdin(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
+    let echo = if tty { Echo::off() } else { None };
     let mut line = String::new();
     let got = std::io::stdin().read_line(&mut line).map_err(|e| format!("could not read the value: {e}"));
-    #[cfg(unix)]
-    if restore {
-        let _ = std::process::Command::new("stty").arg("echo").stdin(std::process::Stdio::inherit()).status();
+    if let Some(echo) = echo {
+        echo.on();
         eprintln!();
     }
-    let _ = tty;
     got.map(|_| line)
+}
+
+/// A terminal whose typing isn't shown until [`Echo::on`].
+struct Echo {
+    #[cfg(windows)]
+    mode: u32,
+}
+
+impl Echo {
+    #[cfg(unix)]
+    fn off() -> Option<Echo> {
+        let off = std::process::Command::new("stty").arg("-echo").stdin(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
+        off.then_some(Echo {})
+    }
+
+    #[cfg(unix)]
+    fn on(self) {
+        let _ = std::process::Command::new("stty").arg("echo").stdin(std::process::Stdio::inherit()).status();
+    }
+
+    #[cfg(windows)]
+    fn off() -> Option<Echo> {
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE};
+        // SAFETY: the standard input handle and a mode read from it.
+        unsafe {
+            let input = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0;
+            if GetConsoleMode(input, &mut mode) == 0 || SetConsoleMode(input, mode & !ENABLE_ECHO_INPUT) == 0 {
+                return None;
+            }
+            Some(Echo { mode })
+        }
+    }
+
+    #[cfg(windows)]
+    fn on(self) {
+        use windows_sys::Win32::System::Console::{GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE};
+        // SAFETY: puts back the mode read in off.
+        unsafe {
+            SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), self.mode);
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn off() -> Option<Echo> {
+        None
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn on(self) {}
 }
 
 #[cfg(test)]

@@ -336,33 +336,69 @@ pub fn run_program(node: &Node, inputs: &Inputs, secret_env: &[(String, String)]
 
 /// Stops a program and everything it started.
 fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
-    }
+    kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Kills a process and the ones it started: its process group on Linux
+/// and macOS (programs are started in a group of their own), its tree on
+/// Windows. Says whether that worked.
+fn kill_tree(pid: u32) -> bool {
+    let quiet = |mut c: std::process::Command| {
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.status().is_ok_and(|s| s.success())
+    };
+    #[cfg(unix)]
+    {
+        let mut c = std::process::Command::new("kill");
+        c.args(["-KILL", "--", &format!("-{pid}")]);
+        quiet(c)
+    }
+    #[cfg(windows)]
+    {
+        let mut c = neo_desktop::command("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        quiet(c)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, quiet);
+        false
+    }
 }
 
 /// Stops a program a runtime that stopped left running, if the process
 /// with that number is still the one it started (its command line is the
 /// same). Says whether it did.
 pub fn stop_orphan(pid: i64, argv: &Value) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-        let want: Vec<String> = argv.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        let got: Vec<String> = cmdline.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
-        if want.is_empty() || got != want {
-            return false;
-        }
-        std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status().is_ok_and(|s| s.success())
+    let want: Vec<String> = argv.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    let Ok(pid) = u32::try_from(pid) else { return false };
+    match command_line(pid) {
+        Some(got) if !want.is_empty() && got == want => kill_tree(pid),
+        _ => false,
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (pid, argv);
-        false
+}
+
+/// The command line the process with this number was started with.
+#[cfg(target_os = "linux")]
+fn command_line(pid: u32) -> Option<Vec<String>> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(cmdline.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+}
+
+/// The command line the process with this number was started with.
+#[cfg(not(target_os = "linux"))]
+fn command_line(pid: u32) -> Option<Vec<String>> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
+    let cmd = system.process(pid)?.cmd();
+    if cmd.is_empty() {
+        return None;
     }
+    Some(cmd.iter().map(|p| p.to_string_lossy().into_owned()).collect())
 }
 
 #[cfg(test)]
