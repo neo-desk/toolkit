@@ -1,0 +1,59 @@
+# Temporary: looks at what NeoToolbox's Restart button reads on a real Mac,
+# for an app updated while open. Removed once the cause is found.
+name: Mac restart probe
+on:
+  pull_request:
+    paths: [.github/workflows/mac-restart-probe.yml]
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build neo
+        run: cargo build -q --release -p neo-cli && cp target/release/neo /tmp/neo
+      - name: Stand-in releases of Files 0.1.4 and 0.1.5
+        run: |
+          for v in 0.1.4 0.1.5; do
+            mkdir -p /tmp/si-$v/files/stable
+            cd /tmp/si-$v/files/stable
+            curl -fsSLO https://github.com/neo-desk/files/releases/download/v$v/manifest.toml
+            curl -fsSLO https://github.com/neo-desk/files/releases/download/v$v/neo-files-macos-aarch64
+            grep -E '^(version|commit)' manifest.toml
+          done
+      - name: Install Files 0.1.4 and open it
+        run: |
+          set -x
+          echo "shell TMPDIR=$TMPDIR USER=$USER"; launchctl getenv TMPDIR || true
+          NEO_UPDATE_URL="file:///tmp/si-0.1.4/{repo}" /tmp/neo install Files
+          ls ~/Applications; cat ~/Applications/Files.app/Contents/Info.plist | head -30
+          # Files' own updater would fetch the real newest release; keep it to 0.1.4's world.
+          mkdir -p ~/.config/neo/apps; printf '[updates]\nauto = false\n' > ~/.config/neo/apps/neo-files.toml
+          open ~/Applications/Files.app
+          sleep 30
+          ps -axo pid,lstart,comm | grep -i neo-files | grep -v grep || true
+          /tmp/neo running || true
+          ls -la "$TMPDIR" | grep neo || true; ls -la "${TMPDIR}neo-$USER" || true
+          ls -la ~/.config/neo/updates || true
+          for f in ~/.config/neo/updates/neo-files.*; do echo "== $f"; cat "$f"; echo; done
+          screencapture -x /tmp/files-open.png || true
+      - name: Update Files to 0.1.5 while it is open, as NeoToolbox does
+        run: |
+          set -x
+          NEO_UPDATE_URL="file:///tmp/si-0.1.5/{repo}" /tmp/neo update Files
+          sleep 5
+          ps -axo pid,lstart,comm | grep -i neo-files | grep -v grep || true
+          /tmp/neo running || true
+          for f in ~/.config/neo/updates/neo-files.*; do echo "== $f"; cat "$f"; echo; done
+          codesign -dv ~/Applications/Files.app 2>&1 | head -5 || true
+          sleep 20
+          echo "after 20 s:"; ps -axo pid,lstart,comm | grep -i neo-files | grep -v grep || true
+          /tmp/neo running || true
+          log show --last 2m --predicate 'process == "kernel" && eventMessage CONTAINS "neo-files"' 2>/dev/null | tail -20 || true
+          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i neo || true
+          screencapture -x /tmp/files-after.png || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe
+          path: /tmp/*.png
