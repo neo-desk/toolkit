@@ -49,7 +49,7 @@ fn commands() -> Commands<Msg> {
             ask(Request::Log { name: text(a, 0)?, run: a.optional(1, neo_desktop::control::Args::number)?.map(|n| n as i64) }, r)
         })
         .effect(Effect::Read)
-        .query("check", "path: path", "{ok: bool, title?: text, nodes?: integer, problems: list text}", "Reads a template and says what is wrong in it.", move |a, r| {
+        .query("check", "path: path", "{ok: bool, title?: text, nodes?: integer, problems: list text, warnings?: list json, needs?: list json}", "Reads a template and says what is wrong in it, what may be a mistake though it runs (warnings), and what it needs.", move |a, r| {
             ask(Request::Check { path: a.path(0)? }, r)
         })
         .effect(Effect::Read)
