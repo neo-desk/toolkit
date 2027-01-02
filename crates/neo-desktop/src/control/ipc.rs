@@ -180,7 +180,7 @@ pub fn running() -> Vec<String> {
 
 /// Every Neo app's prefix, for finding them on Windows, where pipes are not
 /// listed in a folder of Neo's.
-pub const KNOWN: [&str; 14] = ["apollo", "calculator", "code", "disk", "files", "installer", "launcher", "monitor", "photos", "recorder", "settings", "shell", "terminal", "videos"];
+pub const KNOWN: [&str; 16] = ["apollo", "calculator", "code", "disk", "files", "flow", "flow-editor", "installer", "launcher", "monitor", "photos", "recorder", "settings", "shell", "terminal", "videos"];
 
 /// Starts listening, on a thread of its own, for as long as the app runs.
 pub(crate) fn serve<M: Clone + Send + 'static>(shared: Arc<Shared<M>>) -> std::io::Result<()> {

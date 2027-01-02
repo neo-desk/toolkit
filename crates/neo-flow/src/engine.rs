@@ -67,6 +67,8 @@ pub enum Request {
     Check {
         path: PathBuf,
     },
+    /// Every kind of node there is, for an editor's palette.
+    Palette,
 }
 
 /// What reaches the runtime's thread.
@@ -334,6 +336,7 @@ impl Engine {
                 Ok(json!({ "stopped": stopped }))
             }
             Request::Status { name } => self.status(&name),
+            Request::Palette => Ok(Value::Array(crate::palette::kinds().iter().map(crate::palette::KindInfo::to_json).collect())),
             Request::Log { name, run } => {
                 let inst = self.instances.get(&name);
                 let opened;
@@ -719,6 +722,7 @@ impl Engine {
             Concurrency::Queue | Concurrency::Parallel(_) => {
                 r.outstanding += 1;
                 inst.waiting.entry(node.id.clone()).or_default().push_back(task);
+                (self.cfg.emit)("node-state", json!({ "flow": instance, "run": run, "node": node.id, "state": "waiting" }));
             }
             Concurrency::Drop => {
                 let _ = inst.log.task_started(run, &node.id, n, attempt, &inputs_json(&task.inputs));
@@ -746,6 +750,7 @@ impl Engine {
         let Some(inst) = self.instances.get_mut(instance) else { return };
         let _ = inst.log.task_started(task.run, &node.id, task.n, task.attempt, &inputs_json(&task.inputs));
         inst.busy.entry(node.id.clone()).or_default().push(task.clone());
+        (self.cfg.emit)("node-state", json!({ "flow": instance, "run": task.run, "node": node.id, "state": "running" }));
         let (apps, tx, node, instance) = (self.cfg.apps.clone(), self.tx.clone(), node.clone(), instance.to_owned());
         let _ = std::thread::Builder::new().name(format!("flow-task-{}", node.id)).spawn(move || {
             let outputs = match node.kind {
@@ -770,6 +775,7 @@ impl Engine {
         busy.remove(i);
         let state = if outputs.contains_key("error") { "failed" } else { "done" };
         let _ = inst.log.task_ended(run, node_id, n, state, Some(&outputs));
+        (self.cfg.emit)("node-state", json!({ "flow": instance, "run": run, "node": node_id, "state": state }));
         if let Some(r) = inst.runs.get_mut(&run) {
             r.outstanding = r.outstanding.saturating_sub(1);
         }
@@ -790,6 +796,12 @@ impl Engine {
         let Some(inst) = self.instances.get_mut(instance) else { return };
         let mut heard_error = false;
         for (port, v) in out {
+            // For an editor to light the wire: what came out, and how far it can be trusted.
+            let mut told = json!({ "flow": instance, "run": run, "node": node_id, "port": port, "value": summary(&v.data), "trusted": v.trust == crate::value::Trust::Trusted });
+            if let crate::value::Trust::Untrusted(from) = &v.trust {
+                told["from"] = json!(from);
+            }
+            (self.cfg.emit)("value", told);
             let from = PortRef { node: node_id.to_owned(), port: port.clone() };
             let flow = inst.ports.get(node_id).and_then(|p| p.output(port)).map_or(Flow::Event, |p| p.flow);
             if flow == Flow::Behavior {
@@ -807,6 +819,11 @@ impl Engine {
             for to in targets {
                 self.queue.push_back((instance.to_owned(), run, to, v.clone()));
             }
+        }
+        // Tasks say how they went when they end; the rest, as they fire.
+        if inst.nodes.get(node_id).is_some_and(|n| !n.kind.effectful()) {
+            let state = if out.contains_key("error") { "failed" } else { "done" };
+            (self.cfg.emit)("node-state", json!({ "flow": instance, "run": run, "node": node_id, "state": state }));
         }
         if let Some(e) = out.get("error")
             && !heard_error
@@ -909,6 +926,12 @@ impl Engine {
     pub fn flows_dir(&self) -> &Path {
         &self.cfg.flows
     }
+}
+
+/// Most of a value, as JSON text, for telling: at most 160 characters.
+pub fn summary(v: &Value) -> String {
+    let text = v.to_string();
+    if text.chars().count() <= 160 { text } else { format!("{}…", text.chars().take(159).collect::<String>()) }
 }
 
 fn next_n(r: &mut Run, node: &str) -> u32 {
@@ -1113,6 +1136,50 @@ to = "write.value"
         assert_eq!(log["tasks"][0]["inputs"]["n"]["trust"], json!("trusted"), "what the person typed");
         assert_eq!(log["tasks"][1]["inputs"]["value"]["trust"], json!({ "untrusted": "calc.double" }), "what an app said");
         assert!(ask(&mut e, Request::Start { name: "nope".into(), input: json!({}) }).unwrap_err().contains("not enabled"));
+    }
+
+    #[test]
+    fn outputs_are_told_as_values_and_nodes_as_states() {
+        let w = World::new();
+        w.flow(
+            "tell",
+            r#"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "m"
+kind = "map"
+template = "seen {n}"
+[[node]]
+id = "double"
+kind = "command"
+command = "calc.double"
+[[wire]]
+from = "go.out"
+to = ["m.in"]
+[[wire]]
+from = "go.out"
+to = "double.trigger"
+"#,
+        );
+        let mut e = w.engine();
+        ask(&mut e, Request::Enable { name: "tell".into(), params: Map::new() }).unwrap();
+        ask(&mut e, Request::Start { name: "tell".into(), input: json!({ "n": 2 }) }).unwrap();
+        until(&mut e, "the run to end", |e| going(e, "tell") == 0);
+        let events = w.events.lock().unwrap().clone();
+        let values: Vec<&Value> = events.iter().filter(|(n, _)| n == "value").map(|(_, f)| f).collect();
+        let m = values.iter().find(|v| v["node"] == "m" && v["port"] == "out").expect("m.out is told");
+        assert_eq!((m["flow"].clone(), m["value"].clone(), m["trusted"].clone()), (json!("tell"), json!("\"seen 2\""), json!(true)));
+        assert!(m["run"].as_i64().is_some());
+        let result = values.iter().find(|v| v["node"] == "double" && v["port"] == "result").expect("double.result is told");
+        assert_eq!((result["trusted"].clone(), result["from"].clone()), (json!(false), json!("calc.double")));
+        let states: Vec<(String, String)> = events.iter().filter(|(n, _)| n == "node-state").map(|(_, f)| (f["node"].as_str().unwrap().to_owned(), f["state"].as_str().unwrap().to_owned())).collect();
+        let double: Vec<&str> = states.iter().filter(|(n, _)| n == "double").map(|(_, s)| s.as_str()).collect();
+        assert_eq!(double, ["running", "done"]);
+        assert!(states.contains(&("m".into(), "done".into())), "{states:?}");
+        // A long value is cut short.
+        assert!(summary(&json!("x".repeat(500))).chars().count() <= 160);
     }
 
     #[test]

@@ -7,6 +7,31 @@ use neo_desktop::update;
 
 use crate::AppInfo;
 use crate::apps;
+
+/// Where a helper of the first app's is put: beside its program.
+pub fn helper_path(app: &AppInfo, helper: &str) -> PathBuf {
+    program_path(app).with_file_name(format!("{helper}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Puts the helpers (see [`crate::helpers`]) beside the first app's program,
+/// in place of any that are there, even running.
+pub fn place_helpers() -> Result<(), String> {
+    let Some(first) = apps().first() else { return Ok(()) };
+    for helper in crate::helpers() {
+        let (from, to) = (built(helper), helper_path(first, helper));
+        let fresh = to.with_extension("new");
+        std::fs::copy(&from, &fresh).map_err(|e| format!("could not copy {} to {}: {e}", from.display(), fresh.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755));
+        }
+        // Renamed over the old one, which a running copy keeps until it ends.
+        std::fs::rename(&fresh, &to).map_err(|e| format!("could not put {} in place: {e}", to.display()))?;
+        println!("installed {helper} beside {}", first.name);
+    }
+    Ok(())
+}
 use crate::{built, root};
 
 fn io(context: impl std::fmt::Display) -> impl FnOnce(std::io::Error) -> String {
@@ -184,6 +209,7 @@ pub fn install() -> Result<(), String> {
         record(app);
         println!("installed {}", bundle(app).display());
     }
+    place_helpers()?;
     println!("\nOpen them from Launchpad, or from {} in the Finder. Spotlight finds them within a minute or so.", app_dir().display());
     Ok(())
 }
@@ -258,6 +284,7 @@ pub fn install() -> Result<(), String> {
         record(app);
         println!("installed {}", app.name);
     }
+    place_helpers()?;
     refresh();
     println!("\nThe apps are in your desktop's app menu. If they don't appear yet, log out and back in.");
     let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == bin));
@@ -270,6 +297,11 @@ pub fn install() -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn uninstall() -> Result<(), String> {
     let prefix = prefix();
+    if let Some(first) = apps().first() {
+        for helper in crate::helpers() {
+            let _ = std::fs::remove_file(helper_path(first, helper));
+        }
+    }
     for app in apps() {
         let _ = std::fs::remove_file(prefix.join("bin").join(app.bin));
         let _ = std::fs::remove_file(prefix.join("share/applications").join(format!("{}.desktop", app.id)));
@@ -376,6 +408,7 @@ pub fn install() -> Result<(), String> {
         record(app);
         println!("installed {}", app.name);
     }
+    place_helpers()?;
     println!("\nThe apps are in the Start menu's Neo folder.");
     Ok(())
 }
