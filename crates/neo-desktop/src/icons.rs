@@ -16,19 +16,38 @@ use neo::Image;
 pub fn key(path: &Path, is_dir: bool) -> String {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let own: &[&str] = if cfg!(windows) {
-        &["exe", "lnk", "ico", "cur", "ani", "url", "dll", "scr", "cpl", "msc", "appref-ms", "website"]
+        &["exe", "lnk", "ico", "cur", "ani", "url", "dll", "scr", "cpl", "msc", "msi", "appref-ms", "website"]
     } else if cfg!(target_os = "macos") {
         &["app", "prefpane", "bundle", "plugin", "appex", "icns", "webloc", "inetloc"]
     } else {
         &["desktop", "appimage"]
     };
-    // A file with no extension on Linux may be a program, or anything.
-    let untyped = ext.is_empty() && cfg!(unix) && !cfg!(target_os = "macos");
-    if is_dir || own.contains(&ext.as_str()) || untyped {
+    if is_dir {
+        // An app or bundle is a folder with an icon of its own, and so are
+        // the home folder and the standard ones; every other folder has
+        // the same icon, so a folder of a thousand folders is one look-up.
+        return if own.contains(&ext.as_str()) || standard_folder(path) { format!("path:{}", path.display()) } else { "type:/folder".to_owned() };
+    }
+    // A file with no extension may be a program, an alias, or anything.
+    if ext.is_empty() || own.contains(&ext.as_str()) {
         format!("path:{}", path.display())
     } else {
         format!("type:{ext}")
     }
+}
+
+/// Whether `path` is the home folder or one of the standard folders in it,
+/// which file managers show with icons of their own.
+fn standard_folder(path: &Path) -> bool {
+    static STANDARD: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+    STANDARD
+        .get_or_init(|| {
+            let mut out = vec![crate::fs::home_dir()];
+            out.extend(["DESKTOP", "DOCUMENTS", "DOWNLOAD", "MUSIC", "PICTURES", "VIDEOS", "TEMPLATES", "PUBLICSHARE"].map(crate::fs::user_dir));
+            out
+        })
+        .iter()
+        .any(|p| p == path)
 }
 
 /// The icon of the file at `path`, `side` pixels square, as the system's
@@ -40,7 +59,8 @@ pub fn of_file(path: &Path, side: usize) -> Option<Image> {
     #[cfg(target_os = "macos")]
     let pixels = mac::icon(path, side);
     #[cfg(all(unix, not(target_os = "macos")))]
-    let pixels = linux::icon(path, side);
+    return linux::icon(path, side);
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
     pixels.map(|rgba| Image::new(side as u32, side as u32, rgba))
 }
 
@@ -81,19 +101,68 @@ fn read_picture(path: &Path, side: u32) -> Option<(u32, u32, Vec<u8>)> {
 #[cfg(not(windows))]
 fn finished_in_time(command: &mut std::process::Command, patience: std::time::Duration) -> bool {
     use std::process::Stdio;
-    let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    use std::os::unix::process::CommandExt;
+    // In a group of its own, so whatever it starts is stopped with it.
+    let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn() else { return false };
     let until = std::time::Instant::now() + patience;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
             Ok(None) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
             _ => {
+                // SAFETY: signals the group the child leads, made above.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
                 return false;
             }
         }
     }
+}
+
+/// Clears a thumbnail folder once a run: work a stopped tool left behind,
+/// and thumbnails not looked at for a month.
+#[cfg(not(windows))]
+fn tidy(dir: &Path) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    let dir = dir.to_path_buf();
+    DONE.call_once(move || {
+        let month = std::time::Duration::from_secs(30 * 24 * 3600);
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let old = entry.metadata().and_then(|m| m.accessed().or_else(|_| m.modified())).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > month));
+            if old || entry.file_name().to_string_lossy().starts_with("making-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
+
+/// A thumbnail kept in `dir` for the file at `path` as it is now, or
+/// made with `make` (given where to write a PNG) and kept, or a mark that
+/// nothing could make one, kept so it is not tried again until the file
+/// changes.
+#[cfg(not(windows))]
+fn kept_or_made(dir: &Path, name: &str, path: &Path, side: u32, make: impl FnOnce(&Path) -> bool) -> Option<(u32, u32, Vec<u8>)> {
+    let changed = std::fs::metadata(path).ok()?.modified().ok()?;
+    let fresh = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t >= changed);
+    tidy(dir);
+    let kept = dir.join(name);
+    if fresh(&kept) {
+        return read_picture(&kept, side);
+    }
+    let failed = dir.join(format!("{name}.none"));
+    if fresh(&failed) {
+        return None;
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let work = dir.join(format!("making-{}-{name}", std::process::id()));
+    let made = make(&work) && std::fs::rename(&work, &kept).is_ok();
+    let _ = std::fs::remove_file(&work);
+    if !made {
+        let _ = std::fs::write(&failed, b"");
+        return None;
+    }
+    read_picture(&kept, side)
 }
 
 /// How long a system tool gets to make one thumbnail.
@@ -137,10 +206,30 @@ mod linux {
         }
     }
 
-    pub fn icon(path: &Path, side: usize) -> Option<Vec<u8>> {
+    /// The theme's icon for the file, drawn once for each icon file and
+    /// size and shared after, so a folder of programs that all show the
+    /// same icon holds one copy of it.
+    pub fn icon(path: &Path, side: usize) -> Option<neo::Image> {
+        static DRAWN: Mutex<Vec<((PathBuf, usize), neo::Image)>> = Mutex::new(Vec::new());
         let names = mime::icon_names(mime::Database::system(), path, path.is_dir());
         let themes = themes();
-        names.iter().find_map(|name| themes.find(name, side as u32)).and_then(|file| theme::pixels(&file, side as u32))
+        let file = names.iter().find_map(|name| themes.find(name, side as u32))?;
+        // A desktop entry may name any file: a huge one is no icon.
+        if std::fs::metadata(&file).map_or(true, |m| m.len() > 8 << 20) {
+            return None;
+        }
+        let key = (file, side);
+        if let Some((_, image)) = DRAWN.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+            return Some(image.clone());
+        }
+        let image = neo::Image::new(side as u32, side as u32, theme::pixels(&key.0, side as u32)?);
+        let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        // Kept within bounds, the oldest let go first.
+        if drawn.len() >= 512 {
+            drawn.remove(0);
+        }
+        drawn.push((key, image.clone()));
+        Some(image)
     }
 
     /// `file://` and the path, with what a URI may not hold escaped.
@@ -190,27 +279,9 @@ mod linux {
                 return super::read_picture(&kept, side);
             }
         }
-        let own = own_dir();
-        let kept = own.join(&name);
-        if fresh(&kept, changed) {
-            return super::read_picture(&kept, side);
-        }
-        let failed = own.join(format!("{name}.none"));
-        if fresh(&failed, changed) {
-            return None;
-        }
         let mime = mime::of(path)?;
         let thumbnailer = thumbnailers().into_iter().find(|t| t.mimes.iter().any(|m| m == mime))?;
-        std::fs::create_dir_all(&own).ok()?;
-        let work = own.join(format!("making-{}-{name}", std::process::id()));
-        let mut command = thumbnailer.command(path, &work, side.max(256))?;
-        let made = super::finished_in_time(&mut command, super::PATIENCE) && std::fs::rename(&work, &kept).is_ok();
-        let _ = std::fs::remove_file(&work);
-        if !made {
-            let _ = std::fs::write(&failed, b"");
-            return None;
-        }
-        super::read_picture(&kept, side)
+        super::kept_or_made(&own_dir(), &name, path, side, |work| thumbnailer.command(path, work, side.max(256)).is_some_and(|mut c| super::finished_in_time(&mut c, super::PATIENCE)))
     }
 
     /// An installed thumbnailer: which kinds it makes pictures of, and how.
@@ -230,7 +301,7 @@ mod linux {
                 } else if in_entry && let Some((key, value)) = line.split_once('=') {
                     match key.trim() {
                         "MimeType" => mimes = value.split(';').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect(),
-                        "Exec" => exec = Some(split_exec(value.trim())),
+                        "Exec" => exec = split_exec(value.trim()),
                         "TryExec" => try_exec = Some(value.trim().to_owned()),
                         _ => {}
                     }
@@ -273,8 +344,11 @@ mod linux {
         }
     }
 
-    /// An `Exec=` line's words, with double quotes kept together.
-    fn split_exec(line: &str) -> Vec<String> {
+    /// An `Exec=` line's words, with double quotes kept together. `None`
+    /// for a line that puts the file's name or address inside quotes, as
+    /// the specification forbids: given to a shell, a file named
+    /// `$(…).pdf` would run.
+    fn split_exec(line: &str) -> Option<Vec<String>> {
         let (mut out, mut word, mut quoted, mut any) = (vec![], String::new(), false, false);
         let mut chars = line.chars();
         while let Some(c) = chars.next() {
@@ -284,6 +358,7 @@ mod linux {
                     any = true;
                 }
                 '\\' if quoted => word.extend(chars.next()),
+                '%' if quoted && matches!(chars.clone().next(), Some('i' | 'u' | 'f' | 'F' | 'U')) => return None,
                 c if c.is_whitespace() && !quoted => {
                     if any || !word.is_empty() {
                         out.push(std::mem::take(&mut word));
@@ -296,7 +371,7 @@ mod linux {
         if any || !word.is_empty() {
             out.push(word);
         }
-        out
+        Some(out)
     }
 
     fn on_path(program: &str) -> bool {
@@ -306,8 +381,22 @@ mod linux {
         std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
     }
 
-    /// The thumbnailers installed, the user's first.
+    /// The thumbnailers installed, read again now and then.
     fn thumbnailers() -> Vec<Thumbnailer> {
+        static KEPT: Mutex<Option<(Instant, Vec<Thumbnailer>)>> = Mutex::new(None);
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        match &*kept {
+            Some((when, found)) if when.elapsed() < Duration::from_secs(60) => found.clone(),
+            _ => {
+                let found = installed_thumbnailers();
+                *kept = Some((Instant::now(), found.clone()));
+                found
+            }
+        }
+    }
+
+    /// The thumbnailers installed, the user's first.
+    fn installed_thumbnailers() -> Vec<Thumbnailer> {
         let home = crate::fs::home_dir();
         let data_home = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
         let data_dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
@@ -380,21 +469,27 @@ mod mac {
         })
     }
 
-    /// Quick Look's thumbnail: `qlmanage` writes `<name>.png` into the
-    /// folder it is given.
+    /// Quick Look's thumbnail, kept so each file is read once while it
+    /// stays as it is: `qlmanage` writes `<name>.png` into the folder it
+    /// is given.
     pub fn thumbnail(path: &Path, side: u32) -> Option<(u32, u32, Vec<u8>)> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let work = std::env::temp_dir().join(format!("neo-thumb-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).ok()?;
-        let mut c = crate::command("qlmanage");
-        c.args(["-t", "-s", &side.to_string(), "-o"]).arg(&work).arg(path);
-        let made = super::finished_in_time(&mut c, super::PATIENCE);
-        let picture = if made { std::fs::read_dir(&work).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "png"))) } else { None };
-        let out = picture.and_then(|p| super::read_picture(&p, side));
-        let _ = std::fs::remove_dir_all(&work);
-        out
+        use sha2::Digest;
+        let dir = crate::fs::home_dir().join("Library/Caches/org.neo.desktop/thumbnails");
+        let digest = sha2::Sha256::digest(format!("{side}:{}", path.display()).as_bytes());
+        let name = digest.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>() + ".png";
+        super::kept_or_made(&dir, &name, path, side, |work| {
+            let out = work.with_extension("d");
+            let _ = std::fs::remove_dir_all(&out);
+            if std::fs::create_dir_all(&out).is_err() {
+                return false;
+            }
+            let mut c = crate::command("qlmanage");
+            c.args(["-t", "-s", &side.to_string(), "-o"]).arg(&out).arg(path);
+            let made = super::finished_in_time(&mut c, super::PATIENCE)
+                && std::fs::read_dir(&out).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "png"))).is_some_and(|p| std::fs::rename(p, work).is_ok());
+            let _ = std::fs::remove_dir_all(&out);
+            made
+        })
     }
 }
 
@@ -500,10 +595,12 @@ mod windows {
             if rows == 0 {
                 return None;
             }
-            // A thumbnail with no alpha is opaque; one with alpha is premultiplied.
+            // A thumbnail with no alpha is opaque. One with alpha is
+            // premultiplied, as the shell's own are, unless a colour stands
+            // above its alpha, which only straight alpha can have.
             if pixels.chunks_exact(4).all(|p| p[3] == 0) {
                 pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
-            } else {
+            } else if !pixels.chunks_exact(4).any(|p| p[..3].iter().any(|c| *c > p[3])) {
                 super::unpremultiply(&mut pixels);
             }
             pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
@@ -585,7 +682,11 @@ mod tests {
         let (a, b) = (key(Path::new("/x/a.TXT"), false), key(Path::new("/y/b.txt"), false));
         assert_eq!(a, b, "one look-up for every text file");
         assert_eq!(a, "type:txt");
-        assert_ne!(key(Path::new("/x/a"), true), key(Path::new("/x/b"), true), "each folder its own");
+        assert_eq!(key(Path::new("/x/a"), true), key(Path::new("/x/b"), true), "plain folders share one");
+        let home = crate::fs::home_dir();
+        assert_ne!(key(&home, true), key(Path::new("/x/a"), true), "the home folder has its own");
+        assert_ne!(key(&crate::fs::user_dir("DOWNLOAD"), true), key(&home, true), "and so do the standard ones");
+        assert_ne!(key(Path::new("/x/alias"), false), key(Path::new("/y/other"), false), "a file with no extension may be anything");
         let own = if cfg!(windows) {
             "exe"
         } else if cfg!(target_os = "macos") {
@@ -629,11 +730,12 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_thumbnailer_is_read_and_its_command_filled_in() {
-        let t = linux::Thumbnailer::parse("[Thumbnailer Entry]\nTryExec=sh\nExec=sh -c \"echo %i\" %o -s %s %u 100%%\nMimeType=application/pdf;application/x-pdf;\n").expect("read");
+        let t = linux::Thumbnailer::parse("[Thumbnailer Entry]\nTryExec=sh\nExec=sh -c \"echo \\\"$0\\\" %o\" %i -s %s %u 100%%\nMimeType=application/pdf;application/x-pdf;\n").expect("read");
         assert_eq!(t.mimes, ["application/pdf", "application/x-pdf"]);
         let c = t.command(Path::new("/a b.pdf"), Path::new("/out.png"), 256).unwrap();
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, ["-c", "echo /a b.pdf", "/out.png", "-s", "256", "file:///a%20b.pdf", "100%"]);
+        assert_eq!(args, ["-c", "echo \"$0\" /out.png", "/a b.pdf", "-s", "256", "file:///a%20b.pdf", "100%"], "the file's name a word of its own");
+        assert!(linux::Thumbnailer::parse("[Thumbnailer Entry]\nExec=sh -c \"convert %i %o\"\nMimeType=a/b;\n").is_none(), "a name inside quotes would reach a shell");
         assert!(linux::Thumbnailer::parse("[Thumbnailer Entry]\nTryExec=no-such-program-here\nExec=x %o\nMimeType=a/b;\n").is_none(), "not installed");
     }
 }

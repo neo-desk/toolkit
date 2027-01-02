@@ -131,7 +131,10 @@ fn matches(pattern: &str, name: &str) -> bool {
 
 /// The `Icon=` a desktop entry names.
 fn desktop_entry_icon(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    use std::io::Read;
+    // A desktop entry is small: one that is not is read no further.
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(64 << 10).read_to_string(&mut text).ok()?;
     let mut in_entry = false;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
