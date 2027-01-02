@@ -126,11 +126,14 @@ pub struct GraphWire {
     /// Whether something is wrong with it: it is drawn in the colour of
     /// mistakes.
     pub problem: bool,
+    /// Whether it may be a mistake, though it works: it is drawn in the
+    /// colour of warnings.
+    pub warning: bool,
 }
 
 impl GraphWire {
     pub fn new(from: PortAt, to: PortAt, kind: PortKind, color: Color) -> Self {
-        Self { from, to, kind, color, lit: None, problem: false }
+        Self { from, to, kind, color, lit: None, problem: false, warning: false }
     }
 }
 
@@ -551,7 +554,15 @@ impl<M: 'static> Widget<M> for NodeGraph<M> {
             let Some((a, e)) = self.wire_ends(origin, w, &drag, moving) else { continue };
             let pts = Self::curve(a, e, z);
             let chosen = self.selected == Some(GraphSelection::Wire(k));
-            let color = if w.problem { p.bad } else if w.lit.is_some() { w.color } else { w.color.mix(p.muted, 0.35) };
+            let color = if w.problem {
+                p.bad
+            } else if w.warning {
+                p.warn
+            } else if w.lit.is_some() {
+                w.color
+            } else {
+                w.color.mix(p.muted, 0.35)
+            };
             let thick = (if chosen { 3.5 } else if w.lit.is_some() { 3.0 } else { 2.0 }) * z.max(0.5);
             if chosen {
                 cx.scene.polyline(&pts, thick + 4.0, p.accent.with_alpha(0.35));
