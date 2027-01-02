@@ -747,6 +747,18 @@ mod layout {
     }
 
     #[test]
+    fn text_with_most_lines_wraps_that_far_and_no_further() {
+        const LONG: &str = "The quick brown fox jumps over the lazy dog and keeps on running";
+        let short = draw(|| column().push(text("Fox").width(100.0)).push(tile(BLUE, 100.0, 10.0)).into());
+        let two = draw(|| column().push(text(LONG).width(100.0).max_lines(2)).push(tile(BLUE, 100.0, 10.0)).into());
+        let fits = draw(|| column().push(text("Fox").width(100.0).max_lines(2)).push(tile(BLUE, 100.0, 10.0)).into());
+        let line = first_row(&short, 50, B);
+        let below = first_row(&two, 50, B);
+        assert!(below > line * 3 / 2 && below <= line * 2 + 2, "two lines, not more: {below} against a line of {line}");
+        assert_eq!(first_row(&fits, 50, B), line, "text that fits is left as it is");
+    }
+
+    #[test]
     fn a_larger_window_gives_filling_children_more_room() {
         struct Fill;
         impl App for Fill {

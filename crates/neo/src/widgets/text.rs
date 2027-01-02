@@ -16,6 +16,7 @@ pub struct Text {
     width: Length,
     align: Align,
     wrap: bool,
+    max_lines: Option<usize>,
     layout: Option<TextLayout>,
 }
 
@@ -31,6 +32,7 @@ impl Text {
             width: Length::Shrink,
             align: Align::Start,
             wrap: true,
+            max_lines: None,
             layout: None,
         }
     }
@@ -76,6 +78,14 @@ impl Text {
     /// Keep on one line even when space runs out.
     pub fn no_wrap(mut self) -> Self {
         self.wrap = false;
+        self
+    }
+
+    /// Wraps onto at most `most` lines, the last cut short with an
+    /// ellipsis if the text needs more: as a file manager shows names.
+    pub fn max_lines(mut self, most: usize) -> Self {
+        self.wrap = true;
+        self.max_lines = Some(most.max(1));
         self
     }
 }
@@ -126,6 +136,26 @@ impl<M> Widget<M> for Text {
             }
             let shortened = if fits == 0 { "…".to_string() } else { chars[..fits].iter().collect::<String>().trim_end().to_string() + "…" };
             layout = cx.text().layout(&shortened, &style, None);
+        }
+        // Wrapped text with a most lines it may take, cut short with an
+        // ellipsis where it would take more.
+        if let (Some(most), Some(w)) = (self.max_lines, max_w.filter(|w| w.is_finite())) {
+            let line = cx.text().layout("Ag", &style, None).size().h;
+            let room = line * most as f32 + 0.5;
+            if layout.size().h > room {
+                let chars: Vec<char> = content.chars().collect();
+                let cut = |n: usize| if n == 0 { "…".to_string() } else { chars[..n].iter().collect::<String>().trim_end().to_string() + "…" };
+                let (mut fits, mut too_long) = (0, chars.len());
+                while fits + 1 < too_long {
+                    let mid = (fits + too_long) / 2;
+                    if cx.text().layout(&cut(mid), &style, Some(w)).size().h <= room {
+                        fits = mid;
+                    } else {
+                        too_long = mid;
+                    }
+                }
+                layout = cx.text().layout(&cut(fits), &style, Some(w));
+            }
         }
         let size = limits.resolve(layout.size());
         self.layout = Some(layout);
