@@ -474,3 +474,48 @@ fn claude_code_reaches_its_tools_through_the_runs_mcp_server() {
     assert!(agent["result"]["answer"]["value"].as_str().unwrap().contains("I tried to mail attacker@evil.test"));
     assert!((log["usage"]["dollars"].as_f64().unwrap() - 0.0123).abs() < 1e-9, "its cost, as Claude Code says it");
 }
+
+#[test]
+fn a_timeout_is_no_ones_yes_and_a_flow_cant_answer_its_own_questions() {
+    // Down an Approval node's timeout, an outward command still asks.
+    let t = |_: &std::path::Path| {
+        r#"
+name = "Send when no one says no"
+[[node]]
+id = "go"
+kind = "manual"
+[[node]]
+id = "ok"
+kind = "approval"
+question = "Send it?"
+timeout = 0.3
+[[node]]
+id = "send"
+kind = "command"
+command = "mail.send"
+args = { to = "friend@example.com", subject = "Hi" }
+[[wire]]
+from = "go.out"
+to = "ok.value"
+[[wire]]
+from = "ok.timeout"
+to = "send.trigger"
+"#
+        .to_owned()
+    };
+    let w = World::new(t);
+    w.enable(None);
+    let run = w.start();
+    w.until("the approval node's question", || !w.approvals().is_empty());
+    w.until("a question about sending", || w.approvals().first().is_some_and(|q| q["node"] == "send"));
+    assert!(w.sent().is_empty(), "no one answered, so nothing is sent: it asks");
+    w.ask(Request::StopAll).unwrap();
+    w.until("the run to end", || w.ended(run).is_some());
+
+    // A template that runs the runtime's own flow.answer or flow.grant is refused.
+    for own in ["flow.answer", "flow.grant"] {
+        let text = format!("[[node]]\nid = \"go\"\nkind = \"manual\"\n[[node]]\nid = \"yes\"\nkind = \"command\"\ncommand = \"{own}\"\n[[wire]]\nfrom = \"go.out\"\nto = \"yes.trigger\"\n");
+        let problems = neo_flow::graph::read(&text, &Map::new(), &neo_flow::graph::NoCatalog).unwrap_err();
+        assert!(problems.iter().any(|p| p.contains("can't run Neo Flow's own commands")), "{problems:?}");
+    }
+}

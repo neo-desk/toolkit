@@ -88,6 +88,9 @@ impl Engine {
         match node.kind {
             Kind::Command => {
                 let name = node.text("command").unwrap_or_default();
+                if graph::own_command(name) {
+                    return Verdict::Refuse(format!("a flow can't run Neo Flow's own {name}"));
+                }
                 if !g.command(name) {
                     return Verdict::Refuse(format!("{flow} was not granted {name}, so it was not run"));
                 }
@@ -119,7 +122,7 @@ impl Engine {
                 let asks = node.text("ask") == Some("each time");
                 // A call an agent makes is approved only for itself: an
                 // Approval node before the tool guards it by asking each time.
-                let approved_before = task.reply.is_none() && graph::upstream(&node.id, &inst.tpl.nodes, &inst.tpl.wires).iter().any(|u| u.kind == Kind::Approval);
+                let approved_before = task.reply.is_none() && graph::approved_upstream(&node.id, &inst.tpl.nodes, &inst.tpl.wires);
                 if asks || !from.is_empty() || !approved_before { Verdict::Ask { action: action(node, &args, params), from } } else { Verdict::Run }
             }
             Kind::Program => {
@@ -197,7 +200,8 @@ impl Engine {
         let Some(r) = inst.runs.get_mut(&task.run) else { return };
         let n = super::next_n(r, &guard.id);
         // The answers whose outputs are wired into the tool let it run.
-        let allow: Vec<String> = inst.tpl.wires.iter().filter(|w| w.from.node == guard.id && w.to.iter().any(|t| t.node == tool.id)).map(|w| w.from.port.clone()).collect();
+        // Not timeout: that is no one's yes.
+        let allow: Vec<String> = inst.tpl.wires.iter().filter(|w| w.from.node == guard.id && w.from.port != "timeout" && w.from.port != "answer" && w.to.iter().any(|t| t.node == tool.id)).map(|w| w.from.port.clone()).collect();
         let args = crate::nodes::command_args(tool, &task.inputs).0;
         let value = V { data: Value::Object(args.clone()), trust: crate::value::trust_of(task.inputs.values()) };
         let sources: Vec<(String, String)> = task.inputs.iter().filter_map(|(k, v)| match &v.trust {
@@ -334,8 +338,8 @@ impl Engine {
                 }
                 self.done(&instance, run, &p.row.node, p.row.n, out);
             }
-            Purpose::Call { node, n } => self.let_go(&instance, run, &node, n, answer == "allow", said),
-            Purpose::Guard { tool, n, allow } => self.let_go(&instance, run, &tool, n, allow.iter().any(|a| a == answer), said),
+            Purpose::Call { node, n } => self.let_go(&instance, run, &node, n, state == "answered" && answer == "allow", said),
+            Purpose::Guard { tool, n, allow } => self.let_go(&instance, run, &tool, n, state == "answered" && allow.iter().any(|a| a == answer), said),
         }
     }
 

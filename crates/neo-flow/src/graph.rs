@@ -330,6 +330,36 @@ pub fn upstream<'a>(id: &str, nodes: &'a [Node], wires: &[Wire]) -> Vec<&'a Node
     out
 }
 
+/// Whether a person's answer to an Approval node comes before `id` on a
+/// wire: an answer's output, not its timeout, which goes on with no one's
+/// yes.
+pub fn approved_upstream(id: &str, nodes: &[Node], wires: &[Wire]) -> bool {
+    let mut seen: Vec<String> = vec![id.to_owned()];
+    let mut todo = vec![id.to_owned()];
+    while let Some(cur) = todo.pop() {
+        for w in wires.iter().filter(|w| w.from.port != "tool" && w.from.port != "memory" && w.to.iter().any(|t| t.node == cur)) {
+            let Some(n) = nodes.iter().find(|n| n.id == w.from.node) else { continue };
+            if n.kind == Kind::Approval {
+                if w.from.port != "timeout" {
+                    return true;
+                }
+                continue;
+            }
+            if !seen.contains(&n.id) {
+                seen.push(n.id.clone());
+                todo.push(n.id.clone());
+            }
+        }
+    }
+    false
+}
+
+/// The runtime's own commands, which no flow may run: a flow that could
+/// answer its own questions or grant itself more would need no person.
+pub fn own_command(command: &str) -> bool {
+    command.starts_with("flow.")
+}
+
 /// Whether what reaches a node can come from somewhere anyone could have
 /// written: an app's event, setting or answer, a program, an agent. The
 /// first such node is named.
@@ -363,7 +393,7 @@ fn warn(nodes: &[Node], wires: &[Wire], catalog: &dyn Catalog) -> Vec<Warning> {
     }
     for n in nodes.iter().filter(|n| n.kind == Kind::Command) {
         let asks = n.text("ask") == Some("each time");
-        let approved = upstream(&n.id, nodes, wires).iter().any(|u| u.kind == Kind::Approval);
+        let approved = approved_upstream(&n.id, nodes, wires);
         if effect_of(n, catalog) == Some(Effect::Outward) && !asks && !approved {
             out.push(Warning { from: None, to: None, node: Some(n.id.clone()), text: format!("{} reaches other people or can't be undone, and no Approval comes before it: it will ask you each time it runs.", n.id) });
         }
@@ -829,6 +859,9 @@ fn check_settings(n: &Node, catalog: &dyn Catalog) -> Vec<String> {
         }
         Kind::Command => {
             need_text("command", &mut out);
+            if n.text("command").is_some_and(own_command) {
+                out.push(format!("node {id}: a flow can't run Neo Flow's own commands: it could answer its own questions, or grant itself more"));
+            }
             if let Some(name) = n.text("command") {
                 let schema = catalog.command(name);
                 if let (Some(args), Some(params)) = (n.settings.get("args"), schema.as_ref().and_then(|s| s.params.as_ref())) {
