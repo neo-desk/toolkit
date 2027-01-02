@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "neo"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "armature",
  "armature-render",
@@ -2545,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "neo-cli"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "chrono",
  "neo-desktop",
@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "chrono",
  "flate2",
@@ -2577,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "neo-flow"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anthropic",
  "chrono",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "neo-index"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "libc",
  "neo-desktop",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "neo-term"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "alacritty_terminal",
  "neo",
@@ -2614,14 +2614,14 @@ dependencies = [
 
 [[package]]
 name = "neo-theme"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "armature-render",
 ]
 
 [[package]]
 name = "neo-video"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cc",
  "cpal",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "neo-xtask"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "armature-render",
  "neo-desktop",

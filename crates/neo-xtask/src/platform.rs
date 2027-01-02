@@ -70,7 +70,7 @@ fn icons_dir() -> PathBuf {
 /// Runs a helper tool and ignores failure, for optional cache refreshes.
 #[cfg(unix)]
 fn try_run(program: &str, args: &[&str]) {
-    let _ = Command::new(program).args(args).output();
+    let _ = neo_desktop::command(program).args(args).output();
 }
 
 /// Notes what was installed for `app`, for the Neo Installer (see
@@ -390,7 +390,7 @@ pub fn place(app: &AppInfo, program: &Path, _entry: &str, icons: &Path, _version
         exe = ps_quote(&exe),
         ico = ps_quote(&ico),
     );
-    let ok = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status().is_ok_and(|s| s.success());
+    let ok = neo_desktop::command("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status().is_ok_and(|s| s.success());
     if !ok {
         return Err(format!("could not create the Start menu shortcut {}", lnk.display()));
     }

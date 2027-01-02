@@ -249,7 +249,7 @@ fn url(stand_in: Option<String>, repo: &str, channel: Channel) -> String {
 
 /// Fetches `url` into `to` with `curl`, which every system Neo runs on has.
 fn fetch(url: &str, to: &Path) -> Result<(), String> {
-    let out = Command::new(crate::fs::tool("curl"))
+    let out = crate::command(crate::fs::tool("curl"))
         .args(["--location", "--fail", "--silent", "--show-error", "--connect-timeout", "15", "--max-time", "900", "--output"])
         .arg(to)
         .arg(url)
@@ -379,7 +379,7 @@ fn resign(exe: &Path) {
     let plist = std::fs::read_to_string(contents.join("Info.plist")).unwrap_or_default();
     let Some(id) = plist.split("<key>CFBundleIdentifier</key>").nth(1).and_then(|s| s.split("<string>").nth(1)).and_then(|s| s.split("</string>").next()) else { return };
     let requirement = format!("=designated => identifier \"{id}\"");
-    let _ = Command::new("codesign").args(["--force", "--deep", "--sign", "-", "--identifier", id, "-r", &requirement]).arg(bundle).output();
+    let _ = crate::command("codesign").args(["--force", "--deep", "--sign", "-", "--identifier", id, "-r", &requirement]).arg(bundle).output();
 }
 
 // ---------------------------------------------------------------------------
