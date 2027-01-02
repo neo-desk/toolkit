@@ -55,17 +55,46 @@ fn commands() -> Commands<Msg> {
         .effect(Effect::Read)
         .query("palette", "", "list json", "Every kind of node there is, with its settings and ports, for an editor's palette.", move |_, r| ask(Request::Palette, r))
         .effect(Effect::Read)
+        .query("approvals", "", "list json", "Every question waiting for a person: what it would do exactly, the answers, the form, and where untrusted values came from.", move |_, r| ask(Request::Approvals, r))
+        .effect(Effect::Read)
+        .query("answer", "id: text, answer: text, fields?: json, by?: text", "{id: text, answer: text, by: text}", "Answers a question ID (as flow.approvals gives it) with ANSWER, and the form's FIELDS; BY says who answered.", move |a, r| {
+            let fields = a.get(2).and_then(Value::as_object).cloned().unwrap_or_default();
+            ask(Request::Answer { id: text(a, 0)?, answer: text(a, 1)?, fields, by: a.optional(3, neo_desktop::control::Args::text)? }, r)
+        })
+        .effect(Effect::Change)
+        .query("needs", "name: text", "json", "What the flow needs, in plain words, and what it has been granted.", move |a, r| ask(Request::Needs { name: text(a, 0)? }, r))
+        .effect(Effect::Read)
+        .query("grant", "name: text, keys?: list text, by?: text", "json", "Grants the flow what it needs: all of it, or only KEYS (as flow.needs gives them).", move |a, r| {
+            let keys = a.get(1).and_then(Value::as_array).map(|k| k.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+            ask(Request::Grant { name: text(a, 0)?, keys, by: a.optional(2, neo_desktop::control::Args::text)? }, r)
+        })
+        .effect(Effect::Change)
+        .query("runs", "", "list {flow: text, title: text, run: integer, seconds: number, waiting_for_you: bool}", "Every run going, of every flow: for a stop switch.", move |_, r| ask(Request::Runs, r))
+        .effect(Effect::Read)
         .event("run-started", "flow: text, run: integer, trigger: text", "A run started.")
         .event("run-resumed", "flow: text, run: integer", "A run left by a runtime that stopped was taken up again.")
         .event("run-ended", "flow: text, run: integer, state: done|failed|stopped, reason?: text", "A run ended.")
         .event("problem", "flow: text, error: text", "A flow could not start.")
         .event("value", "flow: text, run: integer, node: text, port: text, value: text, trusted: bool, from?: text", "A node gave a value (as JSON, cut short), and whether it can be trusted: for an editor to light its wire.")
         .event("node-state", "flow: text, run: integer, node: text, state: waiting|running|done|failed|waiting-for-you", "A node in a run began waiting, running, or ended.")
+        .event("approval-asked", "id: text, flow: text, run: integer, node: text, question: text, action: text", "A question waits for a person: flow.approvals has the whole of it.")
+        .event("approval-ended", "id: text, flow: text, run: integer, node: text, answer: text, by?: text", "A question was answered (ANSWER), timed out (timeout) or went with its run (stopped).")
+        .event("grant-needed", "flow: text", "A flow waits for what it needs to be granted.")
 }
 
 /// Runs the runtime with the program's arguments: none to run until
 /// stopped, `--check FILE` to read a template and say what is wrong in it.
 pub fn main(args: Vec<String>) {
+    if args.first().map(String::as_str) == Some("secret") {
+        match crate::secrets::cli(&args[1..], &crate::secrets::Keychain) {
+            Ok(said) => println!("{said}"),
+            Err(e) => {
+                eprintln!("neo-flow: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let [flag, path] = args.as_slice()
         && flag == "--check"
     {
@@ -90,16 +119,16 @@ pub fn main(args: Vec<String>) {
     let data = crate::data_dir().join("flows");
     let control = Arc::new(Mutex::new(Control::new(commands())));
     let emit_to = control.clone();
-    let mut engine = Engine::new(Config {
-        flows: crate::flows_dir(),
-        data: data.clone(),
-        apps: Arc::new(IpcApps { cache: data.join(".schemas") }),
-        emit: Box::new(move |name, fields| {
+    let mut engine = Engine::new(Config::new(
+        crate::flows_dir(),
+        data.clone(),
+        Arc::new(IpcApps { cache: data.join(".schemas") }),
+        Box::new(move |name, fields| {
             if let Ok(c) = emit_to.lock() {
                 c.emit(name, fields);
             }
         }),
-    });
+    ));
     let tx = Mutex::new(engine.sender());
     if let Ok(mut c) = control.lock() {
         c.start_with(

@@ -226,7 +226,7 @@ pub const PROGRAM_TIMEOUT: Duration = Duration::from_secs(60);
 /// other inputs and `env` as `FLOW_…` variables, `stdin` to its input.
 /// It gets a process group of its own, so that it and whatever it starts
 /// are stopped together at its time limit or when `cancel` is set.
-pub fn run_program(node: &Node, inputs: &Inputs, cancel: &Arc<AtomicBool>, started: &mut dyn FnMut(Started)) -> Outputs {
+pub fn run_program(node: &Node, inputs: &Inputs, secret_env: &[(String, String)], cancel: &Arc<AtomicBool>, started: &mut dyn FnMut(Started)) -> Outputs {
     let from = format!("program {}", node.id);
     let fail = |why: String| one("error", V::untrusted(json!(why), from.clone()));
     let mut argv: Vec<String> = node.settings.get("argv").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
@@ -252,6 +252,10 @@ pub fn run_program(node: &Node, inputs: &Inputs, cancel: &Arc<AtomicBool>, start
         if !matches!(k.as_str(), "trigger" | "args" | "stdin") {
             cmd.env(env_name(k), env_value(&v.data));
         }
+    }
+    // A secret its node names: in its environment, and nowhere it is logged.
+    for (k, v) in secret_env {
+        cmd.env(k, v);
     }
     #[cfg(unix)]
     {
@@ -438,7 +442,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut pid = 0;
         let n = node(Kind::Program, json!({ "argv": ["sh", "-c", "echo \"$FLOW_NAME $FLOW_GREETING\"; cat; echo oops >&2; exit 3"], "env": { "greeting": "hi" } }));
-        let out = run_program(&n, &ins(&[("name", V::trusted(json!("Ada"))), ("stdin", V::trusted(json!("in")))]), &cancel, &mut |s| pid = s.pid);
+        let out = run_program(&n, &ins(&[("name", V::trusted(json!("Ada"))), ("stdin", V::trusted(json!("in")))]), &[], &cancel, &mut |s| pid = s.pid);
         assert!(pid > 0);
         assert_eq!(out["stdout"].data, json!("Ada hi\nin"));
         assert_eq!(out["exit"].data, json!(3));
@@ -447,13 +451,13 @@ mod tests {
 
         let n = node(Kind::Program, json!({ "argv": ["sh", "-c", "sleep 30 & sleep 30"], "timeout": 0.3 }));
         let began = Instant::now();
-        let out = run_program(&n, &Inputs::new(), &cancel, &mut |_| {});
+        let out = run_program(&n, &Inputs::new(), &[], &cancel, &mut |_| {});
         assert!(began.elapsed() < Duration::from_secs(5));
         assert!(out["error"].data.as_str().unwrap().contains("longer than 0.3 seconds"), "{out:?}");
 
         let n = node(Kind::Program, json!({ "argv": ["printf", "{\"a\": 1}"], "output": "json" }));
-        assert_eq!(run_program(&n, &Inputs::new(), &cancel, &mut |_| {})["json"].data, json!({ "a": 1 }));
+        assert_eq!(run_program(&n, &Inputs::new(), &[], &cancel, &mut |_| {})["json"].data, json!({ "a": 1 }));
         let n = node(Kind::Program, json!({ "argv": ["echo"] }));
-        assert_eq!(run_program(&n, &ins(&[("args", V::trusted(json!(["a", 2])))]), &cancel, &mut |_| {})["stdout"].data, json!("a 2"));
+        assert_eq!(run_program(&n, &ins(&[("args", V::trusted(json!(["a", 2])))]), &[], &cancel, &mut |_| {})["stdout"].data, json!("a 2"));
     }
 }

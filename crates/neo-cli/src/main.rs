@@ -47,6 +47,10 @@ Usage:
   neo flow log NAME [RUN]          Everything one run did (the latest, without RUN)
   neo flow stop NAME | stop-all    Stop a flow's runs, or every run
   neo flow check FILE              Read a flow's template and say what is wrong in it
+  neo flow needs NAME              What a flow needs, in plain words, and what it was granted
+  neo flow grant NAME [KEY..]      Grant a flow what it needs (all of it, or only these)
+  neo flow approvals               Every question waiting for you
+  neo flow answer ID ANSWER        Answer one (allow, deny, or the answers it offers)
   neo config path                  Where the settings files are
   neo apps                         Every Neo app: the version installed, and the newest on the
                                    channel it follows
@@ -267,10 +271,41 @@ fn flow(words: &[&str]) -> Result<(), String> {
             let c = ask("check", json!({ "path": absolute(file) }))?;
             if c["ok"] == json!(true) {
                 println!("{file}: {} ({} nodes): no mistakes.", c["title"].as_str().unwrap_or(""), c["nodes"]);
+                c["warnings"].as_array().into_iter().flatten().for_each(|w| println!("warning: {}", w["text"].as_str().unwrap_or("")));
             } else {
                 c["problems"].as_array().into_iter().flatten().for_each(|p| println!("{}", p.as_str().unwrap_or("")));
                 return Err(format!("{file} has mistakes"));
             }
+        }
+        ["needs", name] => {
+            let n = ask("needs", json!({ "name": name }))?;
+            println!("{name} {}:", if n["waiting"] == json!(true) { "waits for you to grant what it needs" } else { "was granted" });
+            for need in n["needs"].as_array().into_iter().flatten() {
+                println!("  [{}] {}  ({})", if need["granted"] == json!(true) { "x" } else { " " }, need["what"].as_str().unwrap_or(""), need["key"].as_str().unwrap_or(""));
+            }
+        }
+        ["grant", name, keys @ ..] => {
+            let keys = if keys.is_empty() { Value::Null } else { json!(keys) };
+            let n = ask("grant", json!({ "name": name, "keys": keys, "by": format!("{} via neo", std::env::var("USER").unwrap_or_else(|_| "someone".into())) }))?;
+            let granted = n["needs"].as_array().map_or(0, |a| a.iter().filter(|x| x["granted"] == json!(true)).count());
+            println!("Granted {name} {granted} of what it needs.");
+        }
+        ["approvals"] => {
+            let Value::Array(qs) = ask("approvals", json!({}))? else { return Err("neo-flow answered with something that is not a list".into()) };
+            if qs.is_empty() {
+                println!("Nothing is waiting for you.");
+            }
+            for q in qs {
+                println!("{}\n  {}\n  {}", q["id"].as_str().unwrap_or(""), q["question"].as_str().unwrap_or(""), q["action"].as_str().unwrap_or(""));
+                for f in q["from"].as_array().into_iter().flatten() {
+                    println!("  careful: {} came from {}", f["arg"].as_str().unwrap_or(""), f["source"].as_str().unwrap_or(""));
+                }
+                println!("  answers: {}", q["answers"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default());
+            }
+        }
+        ["answer", id, answer] => {
+            let a = ask("answer", json!({ "id": id, "answer": answer, "by": format!("{} via neo", std::env::var("USER").unwrap_or_else(|_| "someone".into())) }))?;
+            println!("Answered {} with {}.", a["id"].as_str().unwrap_or(""), a["answer"].as_str().unwrap_or(""));
         }
         _ => return Err(format!("That is not something neo flow does.\n\n{HELP}")),
     }

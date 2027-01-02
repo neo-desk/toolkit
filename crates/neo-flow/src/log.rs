@@ -132,6 +132,11 @@ impl Log {
         }
     }
 
+    /// The secrets handed out so far, to scrub from what goes elsewhere.
+    pub fn hidden(&self) -> Vec<String> {
+        self.hidden.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+
     fn clean(&self, text: String) -> String {
         match self.hidden.lock() {
             Ok(h) if !h.is_empty() => crate::secrets::scrub(&text, &h),

@@ -25,10 +25,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::graph::{self, Concurrency, Flow, Kind, Node, OnRestart, PortRef, Template};
+use crate::agent::{Backends, Scheduler, ToolResult};
+use crate::grants::{self, Budget, Grant, Need};
+use crate::graph::{self, Concurrency, Flow, Kind, Node, OnRestart, PortRef, Schemas, Template};
 use crate::log::{Log, Outputs};
 use crate::nodes::{self, Apps, Inputs};
-use crate::value::V;
+use crate::secrets::Secrets;
+use crate::value::{Trust, V};
+
+mod agents;
+mod safety;
+
+pub use safety::Pending;
 
 /// How a request's answer is given back.
 pub type Answer = Box<dyn FnOnce(Result<Value, String>) + Send>;
@@ -69,6 +77,27 @@ pub enum Request {
     },
     /// Every kind of node there is, for an editor's palette.
     Palette,
+    /// Every question waiting for a person.
+    Approvals,
+    /// A person's answer to one.
+    Answer {
+        id: String,
+        answer: String,
+        fields: Map<String, Value>,
+        by: Option<String>,
+    },
+    /// What a flow needs, in plain words, and what it was granted.
+    Needs {
+        name: String,
+    },
+    /// Grants a flow what it needs (all of it, or these keys).
+    Grant {
+        name: String,
+        keys: Option<Vec<String>>,
+        by: Option<String>,
+    },
+    /// Every run going, of every flow: for a stop switch.
+    Runs,
 }
 
 /// What reaches the runtime's thread.
@@ -105,6 +134,33 @@ pub enum Input {
         outputs: Outputs,
     },
     Ask(Request, Answer),
+    /// An agent calls one of its tools; the answer goes to `reply`.
+    ToolCall {
+        instance: String,
+        run: i64,
+        agent: String,
+        tool: String,
+        args: Value,
+        /// How far what the agent has seen so far can be trusted.
+        trust: Trust,
+        reply: Sender<ToolResult>,
+    },
+    /// What an agent call used, for the flow's budget.
+    Usage {
+        instance: String,
+        run: i64,
+        node: String,
+        n: u32,
+        tokens: u64,
+        dollars: f64,
+        turns: u64,
+    },
+    /// A run must stop: an agent ran out of its budget.
+    StopRun {
+        instance: String,
+        run: i64,
+        why: String,
+    },
     /// Ends the runtime, leaving runs as they are in the log.
     Quit,
 }
@@ -118,6 +174,23 @@ pub struct Config {
     pub data: PathBuf,
     pub apps: Arc<dyn Apps>,
     pub emit: Emit,
+    /// Where secrets are kept: the keychain.
+    pub secrets: Arc<dyn Secrets>,
+    /// What runs agents, by name.
+    pub backends: Backends,
+    /// One queue per backend, shared by every flow.
+    pub models: Arc<Scheduler>,
+}
+
+impl Config {
+    /// The runtime as it runs for real: the keychain, Claude Code and the
+    /// Anthropic API, two calls at a time to each (`NEO_FLOW_CALLS` sets
+    /// how many).
+    pub fn new(flows: PathBuf, data: PathBuf, apps: Arc<dyn Apps>, emit: Emit) -> Self {
+        let calls = std::env::var("NEO_FLOW_CALLS").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(2);
+        let limits = HashMap::from([("claude-code".to_owned(), calls), ("anthropic".to_owned(), calls.max(4))]);
+        Self { flows, data, apps, emit, secrets: Arc::new(crate::secrets::Keychain), backends: crate::agent::backends(), models: Arc::new(Scheduler::new(limits)) }
+    }
 }
 
 /// Where the runtime's events go: their name and fields.
@@ -131,6 +204,19 @@ struct Task {
     inputs: Inputs,
     attempt: i64,
     cancel: Arc<AtomicBool>,
+    /// For a call an agent made: where its answer goes. Its outputs go
+    /// back to the agent, not along the node's wires.
+    reply: Option<Sender<ToolResult>>,
+    /// Whether a person said yes to this very call.
+    approved: bool,
+    /// Whether it is waiting for a person rather than running.
+    asking: bool,
+}
+
+impl Task {
+    fn new(run: i64, n: u32, inputs: Inputs, attempt: i64) -> Self {
+        Self { run, n, inputs, attempt, cancel: Arc::new(AtomicBool::new(false)), reply: None, approved: false, asking: false }
+    }
 }
 
 struct Run {
@@ -143,11 +229,22 @@ struct Run {
     outstanding: usize,
     /// Why it went wrong, if a node failed with nothing wired to hear it.
     failed: Option<String>,
+    /// Time spent waiting for a person, which doesn't count against its
+    /// time limit.
+    waited: Duration,
+    /// Since when it has been waiting for a person, if it is.
+    waiting_since: Option<Instant>,
 }
 
 impl Run {
     fn new() -> Self {
-        Self { started: Instant::now(), joins: HashMap::new(), fired: HashMap::new(), outstanding: 0, failed: None }
+        Self { started: Instant::now(), joins: HashMap::new(), fired: HashMap::new(), outstanding: 0, failed: None, waited: Duration::ZERO, waiting_since: None }
+    }
+
+    /// How long it has gone on, not counting waits for a person.
+    fn busy_for(&self) -> Duration {
+        let now_waiting = self.waiting_since.map_or(Duration::ZERO, |s| s.elapsed());
+        self.started.elapsed().saturating_sub(self.waited + now_waiting)
     }
 }
 
@@ -173,6 +270,26 @@ struct Instance {
     waiting: HashMap<String, VecDeque<Task>>,
     /// A debounce's latest: its generation, run and value.
     debounce: HashMap<String, (u64, i64, V)>,
+    /// What the apps said they take and give, when it was enabled.
+    catalog: Schemas,
+    /// What it needs, and what it was granted.
+    needs: Vec<Need>,
+    grant: Option<Grant>,
+    /// Runs left by a runtime that stopped, taken up once it is granted.
+    held: Vec<crate::log::RunRow>,
+    /// The tools wired into each agent, and the memories.
+    tools: HashMap<String, Vec<String>>,
+    memories: HashMap<String, Vec<String>>,
+    /// Each memory's blocks: (memory, block) to its text.
+    memory: BTreeMap<(String, String), V>,
+    budget: Budget,
+}
+
+impl Instance {
+    /// Whether it waits for the person to grant what it needs.
+    fn ungranted(&self) -> bool {
+        !self.grant.as_ref().is_some_and(|g| g.covers(&self.needs))
+    }
 }
 
 enum Job {
@@ -195,6 +312,8 @@ pub struct Engine {
     /// has been: everything that one occurrence reaches reads the values
     /// from before it, as in FRP.
     commits: Vec<(String, PortRef, V)>,
+    /// Questions waiting for a person, by id.
+    pending: BTreeMap<String, Pending>,
 }
 
 /// A run may fire its nodes this many times; more is taken to be a loop.
@@ -203,7 +322,7 @@ const MOST_FIRINGS: u32 = 10_000;
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         let (tx, rx) = channel();
-        Self { cfg, tx, rx, instances: BTreeMap::new(), timers: BinaryHeap::new(), jobs: HashMap::new(), next_id: 1, queue: VecDeque::new(), commits: vec![] }
+        Self { cfg, tx, rx, instances: BTreeMap::new(), timers: BinaryHeap::new(), jobs: HashMap::new(), next_id: 1, queue: VecDeque::new(), commits: vec![], pending: BTreeMap::new() }
     }
 
     /// What threads send to the runtime with.
@@ -274,6 +393,13 @@ impl Engine {
             }
             Input::Done { instance, run, node, n, outputs } => self.done(&instance, run, &node, n, outputs),
             Input::Ask(req, answer) => answer(self.ask(req)),
+            Input::ToolCall { instance, run, agent, tool, args, trust, reply } => self.tool_call(&instance, run, &agent, &tool, args, trust, reply),
+            Input::Usage { instance, run, node, n, tokens, dollars, turns } => {
+                if let Some(i) = self.instances.get(&instance) {
+                    let _ = i.log.add_usage(run, &node, n, tokens, dollars, turns);
+                }
+            }
+            Input::StopRun { instance, run, why } => self.stop_run(&instance, run, &why),
             Input::Quit => {}
         }
     }
@@ -290,6 +416,10 @@ impl Engine {
                 self.status(&name)
             }
             Request::Disable { name } => {
+                let ids: Vec<i64> = self.instances.get(&name).map(|i| i.runs.keys().copied().collect()).unwrap_or_default();
+                for id in ids {
+                    self.drop_questions(&name, id);
+                }
                 let Some(mut inst) = self.instances.remove(&name) else { return Err(format!("{name} is not enabled")) };
                 inst.alive.store(false, Ordering::SeqCst);
                 for runs in inst.busy.values() {
@@ -305,6 +435,9 @@ impl Engine {
             }
             Request::Start { name, input } => {
                 let inst = self.instances.get(&name).ok_or_else(|| format!("{name} is not enabled; `neo flow enable {name}` turns it on"))?;
+                if inst.ungranted() {
+                    return Err(format!("{name} waits for you to grant what it needs: `neo flow needs {name}` lists it, and `neo flow grant {name}` grants it"));
+                }
                 let manual: Vec<String> = inst.tpl.nodes.iter().filter(|n| n.kind == Kind::Manual).map(|n| n.id.clone()).collect();
                 if manual.is_empty() {
                     return Err(format!("{name} has no manual node, so it starts only when its events or timers say"));
@@ -336,6 +469,24 @@ impl Engine {
                 Ok(json!({ "stopped": stopped }))
             }
             Request::Status { name } => self.status(&name),
+            Request::Approvals => Ok(Value::Array(self.pending.values().map(|p| self.approval_json(p)).collect())),
+            Request::Answer { id, answer, fields, by } => self.answer(&id, &answer, fields, by),
+            Request::Needs { name } => {
+                let inst = self.instances.get(&name).ok_or_else(|| format!("{name} is not enabled"))?;
+                Ok(grants::needs_json(&name, &inst.needs, inst.grant.as_ref()))
+            }
+            Request::Grant { name, keys, by } => self.grant(&name, keys, by),
+            Request::Runs => Ok(Value::Array(
+                self.instances
+                    .values()
+                    .flat_map(|i| {
+                        i.runs.iter().map(|(id, r)| {
+                            let asking = self.pending.values().any(|p| p.instance == i.name && p.row.run == *id);
+                            json!({ "flow": i.name, "title": i.tpl.title, "run": id, "seconds": r.started.elapsed().as_secs_f64(), "waiting_for_you": asking })
+                        })
+                    })
+                    .collect(),
+            )),
             Request::Palette => Ok(Value::Array(crate::palette::kinds().iter().map(crate::palette::KindInfo::to_json).collect())),
             Request::Log { name, run } => {
                 let inst = self.instances.get(&name);
@@ -361,7 +512,7 @@ impl Engine {
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
                 let schemas = self.cfg.apps.schemas();
                 Ok(match graph::read(&text, &Map::new(), &schemas) {
-                    Ok(t) => json!({ "ok": true, "title": t.title, "nodes": t.nodes.len(), "problems": [] }),
+                    Ok(t) => json!({ "ok": true, "title": t.title, "nodes": t.nodes.len(), "problems": [], "warnings": t.warnings.iter().map(graph::Warning::to_json).collect::<Vec<_>>(), "needs": grants::needs(&t, &schemas).iter().map(|n| json!({ "key": n.key, "what": n.what })).collect::<Vec<_>>() }),
                     Err(p) => json!({ "ok": false, "problems": p }),
                 })
             }
@@ -387,7 +538,8 @@ impl Engine {
         let runs: Vec<Value> = inst.log.runs(10)?.iter().map(|r| r.to_json()).collect();
         let busy: Vec<Value> = inst.busy.iter().flat_map(|(node, ts)| ts.iter().map(move |t| json!({ "node": node, "run": t.run, "attempt": t.attempt }))).collect();
         let waiting: usize = inst.waiting.values().map(VecDeque::len).sum();
-        Ok(json!({ "flow": name, "title": inst.tpl.title, "enabled": true, "going": inst.runs.keys().collect::<Vec<_>>(), "tasks": busy, "waiting": waiting, "runs": runs }))
+        let approvals = self.pending.values().filter(|p| p.instance == name).count();
+        Ok(json!({ "flow": name, "title": inst.tpl.title, "enabled": true, "going": inst.runs.keys().collect::<Vec<_>>(), "tasks": busy, "waiting": waiting, "runs": runs, "needs_grant": inst.ungranted(), "approvals": approvals, "warnings": inst.tpl.warnings.iter().map(graph::Warning::to_json).collect::<Vec<_>>() }))
     }
 
     /// Reads the flow's template, starts watching what starts it, and
@@ -404,6 +556,9 @@ impl Engine {
             old.alive.store(false, Ordering::SeqCst);
         }
         let log = Log::open(&self.cfg.data.join(name).join("runs.sqlite"))?;
+        let needs = grants::needs(&tpl, &schemas);
+        let grant = Grant::load(&self.cfg.data.join(name));
+        let budget = Budget::of(&tpl);
         self.next_id += 1;
         let generation = self.next_id;
         let mut inst = Instance {
@@ -422,11 +577,40 @@ impl Engine {
             busy: HashMap::new(),
             waiting: HashMap::new(),
             debounce: HashMap::new(),
+            catalog: schemas.clone(),
+            needs,
+            grant,
+            held: vec![],
+            tools: HashMap::new(),
+            memories: HashMap::new(),
+            memory: BTreeMap::new(),
+            budget,
         };
         for w in &inst.tpl.wires {
             for to in &w.to {
-                inst.wires.entry(w.from.clone()).or_default().push(to.clone());
-                inst.feeds.insert(to.clone(), w.from.clone());
+                match (w.from.port.as_str(), to.port.as_str()) {
+                    // A node into an agent's slot: not a value on a wire.
+                    ("tool", "tools") => inst.tools.entry(to.node.clone()).or_default().push(w.from.node.clone()),
+                    ("memory", "memory") => inst.memories.entry(to.node.clone()).or_default().push(w.from.node.clone()),
+                    _ => {
+                        inst.wires.entry(w.from.clone()).or_default().push(to.clone());
+                        inst.feeds.insert(to.clone(), w.from.clone());
+                    }
+                }
+            }
+        }
+        // Memories' blocks: as they were left, or as the template starts them.
+        let kept = inst.log.load_state()?;
+        for n in inst.tpl.nodes.iter().filter(|n| n.kind == Kind::Memory) {
+            for (block, text) in n.settings.get("blocks").and_then(Value::as_object).into_iter().flatten() {
+                inst.memory.insert((n.id.clone(), block.clone()), V::trusted(text.clone()));
+            }
+        }
+        for (node, port, v) in &kept {
+            if let Some(block) = port.strip_prefix("block:")
+                && inst.nodes.get(node).is_some_and(|n| n.kind == Kind::Memory)
+            {
+                inst.memory.insert((node.clone(), block.to_owned()), v.clone());
             }
         }
         for (to, from) in &inst.feeds {
@@ -447,16 +631,43 @@ impl Engine {
             let init = n.settings.get("init").cloned().unwrap_or(init);
             inst.behaviors.insert(PortRef { node: n.id.clone(), port: "value".into() }, V::trusted(init));
         }
-        for (node, port, v) in inst.log.load_state()? {
+        for (node, port, v) in kept.into_iter().filter(|(_, p, _)| !p.starts_with("block:")) {
             inst.behaviors.insert(PortRef { node, port }, v);
         }
-        self.start_sources(&inst);
         let resume = inst.log.running()?;
+        if inst.ungranted() {
+            // Nothing runs, and nothing starts it, until it is granted.
+            inst.held = resume;
+            (self.cfg.emit)("grant-needed", json!({ "flow": name }));
+            self.instances.insert(name.to_owned(), inst);
+            return Ok(());
+        }
+        self.start_sources(&inst);
         self.instances.insert(name.to_owned(), inst);
         for r in resume {
             self.resume(name, r.id, &r.trigger, r.input);
         }
         Ok(())
+    }
+
+    /// Grants a flow what it needs, and starts it if it was waiting.
+    fn grant(&mut self, name: &str, keys: Option<Vec<String>>, by: Option<String>) -> Result<Value, String> {
+        let inst = self.instances.get_mut(name).ok_or_else(|| format!("{name} is not enabled"))?;
+        let was_waiting = inst.ungranted();
+        let g = grants::grant(&inst.needs, keys.as_deref(), &by.unwrap_or_else(|| grants::someone("the socket")))?;
+        g.save(&self.cfg.data.join(name))?;
+        inst.grant = Some(g);
+        let answer = grants::needs_json(name, &inst.needs, inst.grant.as_ref());
+        if was_waiting {
+            let held = std::mem::take(&mut inst.held);
+            let Some(inst) = self.instances.remove(name) else { return Ok(answer) };
+            self.start_sources(&inst);
+            self.instances.insert(name.to_owned(), inst);
+            for r in held {
+                self.resume(name, r.id, &r.trigger, r.input);
+            }
+        }
+        Ok(answer)
     }
 
     fn start_sources(&mut self, inst: &Instance) {
@@ -478,7 +689,7 @@ impl Engine {
                                 }
                                 if e.get("event").and_then(Value::as_str) == Some(event.as_str()) {
                                     let value = V::untrusted(e.get("fields").cloned().unwrap_or(Value::Null), event.clone());
-                                    let _ = tx.lock().map(|tx| tx.send(Input::Fire { instance: instance.clone(), generation, node: node.clone(), value }));
+                                    let _ = tx.lock().map(|tx| drop(tx.send(Input::Fire { instance: instance.clone(), generation, node: node.clone(), value })));
                                 }
                                 true
                             });
@@ -499,7 +710,7 @@ impl Engine {
                             {
                                 last = Some(v.clone());
                                 let value = V::untrusted(v, format!("{app} setting {setting}"));
-                                let _ = tx.lock().map(|tx| tx.send(Input::Setting { instance: instance.clone(), generation, node: node.clone(), value }));
+                                let _ = tx.lock().map(|tx| drop(tx.send(Input::Setting { instance: instance.clone(), generation, node: node.clone(), value })));
                             }
                             std::thread::sleep(every);
                         }
@@ -562,7 +773,7 @@ impl Engine {
         let mut over = vec![];
         for (name, inst) in &self.instances {
             for (id, r) in &inst.runs {
-                if r.started.elapsed() > inst.tpl.limits.run {
+                if r.waiting_since.is_none() && r.busy_for() > inst.tpl.limits.run {
                     over.push((name.clone(), *id, inst.tpl.limits.run));
                 }
             }
@@ -570,6 +781,7 @@ impl Engine {
         for (name, id, limit) in over {
             self.stop_run(&name, id, &format!("it went on longer than {} seconds", limit.as_secs_f32()));
         }
+        self.time_out();
     }
 
     fn start_run(&mut self, instance: &str, node: &str, value: V) -> Result<i64, String> {
@@ -650,7 +862,9 @@ impl Engine {
                 let at = Instant::now() + node.seconds("seconds").unwrap_or_default();
                 self.schedule(at, Job::Debounce { instance: instance.to_owned(), node: node_id.to_owned(), generation: g });
             }
-            Kind::Command | Kind::Program => self.effect(instance, run, &node, n, inputs),
+            Kind::Command | Kind::Program | Kind::Agent | Kind::Approval => self.effect(instance, run, &node, n, inputs),
+            // A memory is not fired: agents read and change it.
+            Kind::Memory => {}
             _ => {
                 let Some(inst) = self.instances.get_mut(instance) else { return };
                 let key = PortRef { node: node_id.to_owned(), port: "value".into() };
@@ -691,6 +905,8 @@ impl Engine {
                 return;
             }
             Ok(Some(t)) if t.state == "dropped" || t.state == "cancelled" => return,
+            // A question put before the runtime stopped: put again, as it was.
+            Ok(Some(t)) if node.kind == Kind::Approval => attempt = t.attempt,
             Ok(Some(t)) => {
                 // Started by a runtime that stopped before it ended.
                 if let (Some(pid), Some(argv)) = (t.pid, &t.argv) {
@@ -706,9 +922,11 @@ impl Engine {
             }
             _ => {}
         }
-        let task = Task { run, n, inputs, attempt, cancel: Arc::new(AtomicBool::new(false)) };
+        let task = Task::new(run, n, inputs, attempt);
         let busy = inst.busy.get(&node.id).map_or(0, Vec::len);
         let room = match node.concurrency {
+            // Questions don't wait for each other.
+            _ if node.kind == Kind::Approval => usize::MAX,
             Concurrency::Parallel(k) => k,
             _ => 1,
         };
@@ -747,6 +965,33 @@ impl Engine {
     }
 
     fn start_task(&mut self, instance: &str, node: &Node, task: Task) {
+        if node.kind == Kind::Approval {
+            self.ask_node(instance, node, task);
+            return;
+        }
+        let Some(inst) = self.instances.get(instance) else { return };
+        match self.verdict(inst, node, &task) {
+            safety::Verdict::Run => {}
+            safety::Verdict::Refuse(why) => return self.refuse(instance, node, task, why),
+            safety::Verdict::Ask { action, from } => return self.ask_call(instance, node, task, action, from),
+        }
+        if node.kind == Kind::Agent {
+            return self.start_agent(instance, node, task);
+        }
+        // A program's secret, in its environment only.
+        let mut env = vec![];
+        if node.kind == Kind::Program
+            && let Some(name) = grants::secret_of(node)
+        {
+            match self.cfg.secrets.get(&name) {
+                Ok(Some(v)) => {
+                    inst.log.hide(&v);
+                    env.push((node.text("secret-env").unwrap_or("FLOW_SECRET").to_owned(), v));
+                }
+                Ok(None) => return self.refuse(instance, node, task, format!("there is no key “{name}” in the keychain: `neo-flow secret set {name}` keeps one")),
+                Err(e) => return self.refuse(instance, node, task, e),
+            }
+        }
         let Some(inst) = self.instances.get_mut(instance) else { return };
         let _ = inst.log.task_started(task.run, &node.id, task.n, task.attempt, &inputs_json(&task.inputs));
         inst.busy.entry(node.id.clone()).or_default().push(task.clone());
@@ -757,7 +1002,7 @@ impl Engine {
                 Kind::Command => nodes::run_command(apps.as_ref(), &node, &task.inputs),
                 _ => {
                     let (tx2, instance2, id) = (tx.clone(), instance.clone(), node.id.clone());
-                    nodes::run_program(&node, &task.inputs, &task.cancel, &mut |s| {
+                    nodes::run_program(&node, &task.inputs, &env, &task.cancel, &mut |s| {
                         let _ = tx2.send(Input::Started { instance: instance2.clone(), run: task.run, node: id.clone(), n: task.n, pid: s.pid, argv: s.argv });
                     })
                 }
@@ -772,12 +1017,23 @@ impl Engine {
         let Some(inst) = self.instances.get_mut(instance) else { return };
         let Some(busy) = inst.busy.get_mut(node_id) else { return };
         let Some(i) = busy.iter().position(|t| t.run == run && t.n == n) else { return };
-        busy.remove(i);
+        let task = busy.remove(i);
         let state = if outputs.contains_key("error") { "failed" } else { "done" };
         let _ = inst.log.task_ended(run, node_id, n, state, Some(&outputs));
         (self.cfg.emit)("node-state", json!({ "flow": instance, "run": run, "node": node_id, "state": state }));
         if let Some(r) = inst.runs.get_mut(&run) {
             r.outstanding = r.outstanding.saturating_sub(1);
+        }
+        // A call an agent made: its answer goes back to the agent.
+        if let Some(reply) = &task.reply {
+            let _ = reply.send(agents::tool_result(&outputs, &inst.log.hidden()));
+            if let Some(next) = inst.waiting.get_mut(node_id).and_then(VecDeque::pop_front)
+                && let Some(node) = inst.nodes.get(node_id).cloned()
+            {
+                self.start_task(instance, &node, next);
+            }
+            self.settle(instance, run);
+            return;
         }
         // The next waiting its turn.
         if let Some(next) = inst.waiting.get_mut(node_id).and_then(VecDeque::pop_front)
@@ -884,6 +1140,10 @@ impl Engine {
     }
 
     fn stop_run(&mut self, instance: &str, run: i64, why: &str) {
+        if !self.instances.get(instance).is_some_and(|i| i.runs.contains_key(&run)) {
+            return;
+        }
+        self.drop_questions(instance, run);
         let Some(inst) = self.instances.get_mut(instance) else { return };
         if inst.runs.remove(&run).is_none() {
             return;
@@ -1049,12 +1309,9 @@ mod tests {
 
         fn engine(&self) -> Engine {
             let events = self.events.clone();
-            let mut e = Engine::new(Config {
-                flows: self.dir.path().join("flows"),
-                data: self.dir.path().join("data"),
-                apps: self.apps.clone(),
-                emit: Box::new(move |n, f| events.lock().unwrap().push((n.to_owned(), f))),
-            });
+            let mut cfg = Config::new(self.dir.path().join("flows"), self.dir.path().join("data"), self.apps.clone(), Box::new(move |n, f| events.lock().unwrap().push((n.to_owned(), f))));
+            cfg.secrets = Arc::new(crate::secrets::InMemory::default());
+            let mut e = Engine::new(cfg);
             e.start_enabled();
             e
         }
@@ -1068,8 +1325,18 @@ mod tests {
         }
     }
 
+    /// Asks the engine; a flow enabled is granted all it needs, as a
+    /// person would on first running it.
     fn ask(e: &mut Engine, req: Request) -> Result<Value, String> {
-        e.ask(req)
+        let grant = match &req {
+            Request::Enable { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        let out = e.ask(req)?;
+        if let Some(name) = grant {
+            e.ask(Request::Grant { name, keys: None, by: Some("a test".into()) })?;
+        }
+        Ok(out)
     }
 
     /// Steps the engine until `done` holds, or fails after a while.

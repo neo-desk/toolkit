@@ -895,12 +895,10 @@ fn check_settings(n: &Node, catalog: &dyn Catalog) -> Vec<String> {
             if !BACKENDS.contains(&backend) {
                 out.push(format!("node {id}: backend should be one of {}", BACKENDS.join(", ")));
             }
-            for key in ["turns"] {
-                if let Some(v) = n.settings.get(key)
-                    && v.as_u64().is_none_or(|t| t == 0)
-                {
-                    out.push(format!("node {id}: {key} should be a whole number above 0"));
-                }
+            if let Some(v) = n.settings.get("turns")
+                && v.as_u64().is_none_or(|t| t == 0)
+            {
+                out.push(format!("node {id}: turns should be a whole number above 0"));
             }
         }
         Kind::Approval => {
