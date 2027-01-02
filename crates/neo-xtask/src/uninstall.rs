@@ -236,8 +236,10 @@ pub fn traces(listing: &Listing, at: &Places) -> Vec<Trace> {
         add(at.cargo_bin.join(exe), Kind::App, "a copy built with cargo");
     }
     // The notes of which build it is, and of what updating has done.
-    for note in ["build", "installed", "told", "lock"] {
-        add(at.config.join("updates").join(format!("{}.{note}", app.bin)), Kind::App, "its version notes");
+    for bin in std::iter::once(app.bin).chain(listing.helpers.iter().copied()) {
+        for note in ["build", "installed", "told", "lock"] {
+            add(at.config.join("updates").join(format!("{bin}.{note}")), Kind::App, "its version notes");
+        }
     }
     for c in caches(app.bin, at) {
         add(c, Kind::App, "its cache");
@@ -472,8 +474,9 @@ mod tests {
         put(&at.prefix.join("bin/neo-flow-editor"), "program");
         put(&at.prefix.join("bin/neo-flow"), "runtime");
         put(&at.cargo_bin.join("neo-flow"), "built with cargo");
+        put(&at.config.join("updates/neo-flow.build"), "version = \"0.1.0\"");
         let found = traces(flow, &at);
-        for p in [at.prefix.join("bin/neo-flow"), at.cargo_bin.join("neo-flow")] {
+        for p in [at.prefix.join("bin/neo-flow"), at.cargo_bin.join("neo-flow"), at.config.join("updates/neo-flow.build")] {
             assert!(found.iter().any(|t| t.place == Place::Path(p.clone()) && t.kind == Kind::App), "{} {found:?}", p.display());
         }
         remove(&found, false, at.system).unwrap();
