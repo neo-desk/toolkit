@@ -38,31 +38,25 @@ impl Drop for Server {
     }
 }
 
-/// A token no one else can guess: from the system's random source.
-fn token() -> String {
+/// A token no one else can guess: from the system's random source, on
+/// every system. With none to be had there is no server.
+fn token() -> Result<String, String> {
     let mut bytes = [0u8; 24];
-    let got = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
-    if got.is_err() {
-        // Not a Unix: time and addresses, hashed. Good enough for a
-        // listener on 127.0.0.1 that lives for one run.
-        use std::hash::{BuildHasher, Hasher};
-        for (i, chunk) in bytes.chunks_mut(8).enumerate() {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-            h.write_usize(i);
-            chunk.copy_from_slice(&h.finish().to_le_bytes()[..chunk.len()]);
-        }
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    getrandom::fill(&mut bytes).map_err(|e| format!("could not make the agent's tool server a token: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
+
+/// Connections served at once; more wait to be taken.
+const MOST_CONNECTIONS: usize = 16;
 
 /// Starts a server for `host`'s tools.
 pub fn serve(host: Arc<dyn ToolHost>) -> Result<Server, String> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("could not start the agent's tool server: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let token = token();
+    let token = token()?;
     let stop = Arc::new(AtomicBool::new(false));
     let (t, s) = (token.clone(), stop.clone());
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("flow-mcp".into())
         .spawn(move || {
@@ -71,8 +65,15 @@ pub fn serve(host: Arc<dyn ToolHost>) -> Result<Server, String> {
                     return;
                 }
                 let Ok(conn) = conn else { continue };
-                let (host, t, s) = (host.clone(), t.clone(), s.clone());
-                let _ = std::thread::Builder::new().name("flow-mcp-conn".into()).spawn(move || connection(conn, host.as_ref(), &t, &s));
+                while open.load(Ordering::SeqCst) >= MOST_CONNECTIONS && !s.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                open.fetch_add(1, Ordering::SeqCst);
+                let (host, t, s, open) = (host.clone(), t.clone(), s.clone(), open.clone());
+                let _ = std::thread::Builder::new().name("flow-mcp-conn".into()).spawn(move || {
+                    connection(conn, host.as_ref(), &t, &s);
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
             }
         })
         .map_err(|e| e.to_string())?;
@@ -294,5 +295,8 @@ mod tests {
         assert_eq!(old["error"]["code"], -32022);
         assert!(post(&s.url, "wrong", &json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" })).unwrap_err().contains("401"));
         assert_eq!(config(&s)["mcpServers"]["flow"]["headers"]["Authorization"], format!("Bearer {}", s.token));
+        // Random on every system.
+        let (a, b) = (token().unwrap(), token().unwrap());
+        assert!(a != b && a.len() == 48 && a.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

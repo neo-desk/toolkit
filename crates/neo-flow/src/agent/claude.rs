@@ -74,8 +74,13 @@ impl ClaudeCode {
             "mcp__flow",
             "--permission-mode",
             "dontAsk",
+            // The user's settings, for how Claude Code signs in and which
+            // model it uses; but none of their hooks (below), and no
+            // project's.
             "--setting-sources",
             "user",
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
             "--no-session-persistence",
         ]
         .map(str::to_owned)
@@ -188,13 +193,10 @@ impl Backend for ClaudeCode {
             return fail(format!("could not make {}: {e}", call.scratch.display()));
         }
         let config = call.scratch.join("mcp.json");
-        // Only its owner can read the token.
-        let written = std::fs::write(&config, mcp::config(&server).to_string());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600));
-        }
+        // Only its owner can read the token: made so, never readable by
+        // others even for a moment (on Windows the folder's own access,
+        // the user's alone, is what it gets).
+        let written = write_private(&config, &mcp::config(&server).to_string());
         if let Err(e) = written {
             return fail(format!("could not write its tool list: {e}"));
         }
@@ -203,6 +205,9 @@ impl Backend for ClaudeCode {
         for v in SESSION_VARS {
             cmd.env_remove(v);
         }
+        // Not the user's CLAUDE.md: a flow's agent reads only what the flow
+        // gives it.
+        cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
         // A tool call can wait for a person's answer.
         cmd.env("MCP_TOOL_TIMEOUT", (call.tool_timeout.as_millis() + 60_000).to_string());
         #[cfg(unix)]
@@ -327,5 +332,32 @@ mod tests {
         assert_eq!(pair("--model").as_deref(), Some("sonnet"));
         assert_eq!(pair("--max-budget-usd").as_deref(), Some("0.5000"));
         assert_eq!(pair("--permission-mode").as_deref(), Some("dontAsk"));
+        assert_eq!(pair("--settings").as_deref(), Some(r#"{"disableAllHooks":true}"#), "none of the user's hooks run in a flow's agent");
     }
+
+    #[test]
+    fn its_tool_list_is_written_for_its_owner_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("mcp.json");
+        std::fs::write(&f, "old").unwrap();
+        write_private(&f, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+}
+
+/// Writes `text` to a new file that only its owner can read.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path)?;
+    f.write_all(text.as_bytes())
 }
