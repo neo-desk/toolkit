@@ -25,10 +25,21 @@ interprocess = "2"
 # files to the Recycle Bin.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
-# For finding and drawing the icons apps name, from the icon theme.
+# For finding and drawing the icons apps name, from the icon theme, and the
+# names of thumbnails in the freedesktop.org cache.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
 resvg = { version = "0.45", default-features = false }
+md-5 = "0.10"
+
+# For reading the thumbnails macOS and Linux make, and icons from the icon theme.
+[target.'cfg(not(windows))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# For the icons Finder shows for files and apps.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "NSGraphicsContext", "NSImage", "NSWorkspace", "objc2-core-foundation"] }
 
 [[example]]
 name = "stopwatch"
